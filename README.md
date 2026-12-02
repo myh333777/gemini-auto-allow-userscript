@@ -5,16 +5,22 @@
 </p>
 
 <p align="center">
-  <a href="https://raw.githubusercontent.com/myh333777/gemini-auto-allow-userscript/main/gemini-mcp-auto-allow.user.js"><img src="https://img.shields.io/badge/%E4%B8%80%E9%94%AE%E5%AE%89%E8%A3%85_Userscript-v3.5.0-2B5B84?style=for-the-badge&amp;logo=tampermonkey&amp;logoColor=white" alt="一键安装 Userscript v3.5.0"></a>
+  <a href="https://raw.githubusercontent.com/myh333777/gemini-auto-allow-userscript/main/gemini-mcp-auto-allow.user.js"><img src="https://img.shields.io/badge/%E4%B8%80%E9%94%AE%E5%AE%89%E8%A3%85_Userscript-v3.6.0-2B5B84?style=for-the-badge&amp;logo=tampermonkey&amp;logoColor=white" alt="一键安装 Userscript v3.6.0"></a>
 </p>
 
 <p align="center">
-  <a href="https://raw.githubusercontent.com/myh333777/gemini-auto-allow-userscript/main/gemini-mcp-auto-allow.user.js"><img src="https://img.shields.io/badge/Version-v3.5.0-3776AB?style=flat-square" alt="Version v3.5.0"></a>
+  <a href="https://raw.githubusercontent.com/myh333777/gemini-auto-allow-userscript/main/gemini-mcp-auto-allow.user.js"><img src="https://img.shields.io/badge/Version-v3.6.0-3776AB?style=flat-square" alt="Version v3.6.0"></a>
   <img src="https://img.shields.io/badge/Target-gemini.google.com-4B5563?style=flat-square" alt="Target gemini.google.com">
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-22C55E?style=flat-square" alt="License: MIT"></a>
 </p>
 
-## 核心功能（v3.5.0）
+## 核心功能（v3.6.0）
+
+0. **双空格自定义提示词快捷菜单 & 词库管理 + 新对话默认「任务」模式（v3.6.0 新增）**
+   - **快速双空格（Space ×2）唤出提示词菜单**：在 Gemini 输入框内连续敲两次空格即弹出快捷选词面板，支持关键词实时搜索、分类筛选、`↑/↓` 切换、`1-9` 数字快选、`Enter` 插入、`Shift+Enter` 插入并发送、`Tab` 仅插入、`Esc` 关闭，自动清理触发空格不留多余空白，并支持 `{{cursor}}` 光标占位符。
+   - **自定义提示词管理面板**：可从选词菜单右上角 `⚙️ 管理` 或右下角控制台 `📝 管理自定义提示词` 打开，支持增删改、置顶、分类/快捷词、选中直发开关、跨标签实时同步以及 JSON 一键导入/导出备份。
+   - **新对话默认切换「任务」模式**：打开新对话（`/app`）或点击「发起新对话」时自动点击底部「任务 / Task」分段按钮；若当前会话手动切回「对话」，脚本会尊重你的选择，不会反复抢切。
+   - **修复多会话侧边栏误判生成中导致的错误排队**：严格隔离左侧边栏（`<main>` 包裹侧边栏导致的跨会话 `in-progress` 转圈串台），已回复完成的会话不再误判为「等待本轮回复结束」。
 
 1. **全覆盖自动审批**
    - 同时监听 `remy-confirmation-card`、`remy-confirmation-card-v2`、`spark-waiting-for-user-banner` 以及 `[role="dialog"]` / `[role="alertdialog"]`（内置删除对话/清空记录类危险弹窗黑名单防误点）。

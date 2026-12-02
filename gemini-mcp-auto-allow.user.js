@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Gemini MCP & Task Auto Always Allow (+ Prompt Queue & Multi-Tab)
 // @namespace    https://github.com/myh333777/gemini-auto-allow-userscript
-// @version      3.5.0
-// @description  自动放行 Gemini 工具/任务权限审批卡片；兼容任务模式与普通聊天模式；精准监测侧边栏 remy-goal-status-badge 小旗并后台打开/完工自动关闭；接入 vLLM S1+S2 双系统（单 sk-vsr Key 开箱即用）智能判断自动继续/生成恰当回复/暂停待人工选择；支持回车消息排队、紧凑窄窗主题与可拖动浮窗。
+// @version      3.6.0
+// @description  自动放行 Gemini 工具/任务权限审批卡片；修复多会话侧边栏误判生成中导致的错误排队；支持双空格唤出自定义提示词快捷菜单与提示词管理；新对话默认自动切换「任务」模式；精准监测侧边栏小旗并后台打开/完工自动关闭；接入 vLLM S1+S2 双系统智能判断与回复；支持回车消息排队、紧凑窄窗主题与可拖动浮窗。
 // @author       myh333777
 // @match        https://gemini.google.com/*
 // @homepageURL  https://github.com/myh333777/gemini-auto-allow-userscript
@@ -19,11 +19,12 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '3.5.0';
+  const SCRIPT_VERSION = '3.6.0';
   const STORAGE_SETTINGS_KEY = 'gemini_aa_settings_v3';
   const STORAGE_QUEUE_PREFIX = 'gemini_aa_queue_v3:';
   const STORAGE_OPENED_FLAGS_KEY = 'gemini_aa_opened_flags_v3';
   const STORAGE_UI_POS_KEY = 'gemini_aa_ui_pos_v3';
+  const STORAGE_PROMPTS_KEY = 'gemini_aa_prompts_v1';
   const TAB_CHANNEL_NAME = 'gemini-auto-allow-v3-tabs';
   const TAB_ID = `tab_${Math.random().toString(36).slice(2, 9)}`;
 
@@ -71,6 +72,8 @@
     autoCloseHandledTab: true, // 自动打开的待审批标签在任务彻底跑完后自动关闭
     compactNarrowTheme: true, // 紧凑窄窗主题：收紧留白并在窄窗下保持侧边栏并排不收缩
     titleStatusEnabled: true,
+    promptMenuEnabled: true, // 双空格唤出自定义提示词快捷菜单
+    autoTaskModeOnNewChat: true, // 打开新对话时默认自动切换到「任务」模式
   };
 
   function loadSettings() {
@@ -212,6 +215,23 @@
   let popoverOpen = false;
   let queueDockEl = null;
   let lastQueueRenderKey = '';
+
+  // 自定义提示词与新对话任务模式状态
+  let customPrompts = [];
+  let promptPickerEl = null;
+  let promptPickerOpen = false;
+  let promptPickerQuery = '';
+  let promptPickerCategory = '全部';
+  let promptPickerActiveIdx = 0;
+  let promptPickerSavedRange = null;
+  let promptPickerSavedEditor = null;
+  let promptManagerEl = null;
+  let promptManagerOpen = false;
+  let promptManagerEditingId = null;
+  let promptManagerSearch = '';
+  let lastSpaceAt = 0;
+  let lastSpaceEditor = null;
+  let taskModeAppliedForSession = false;
   // ==================================================
 
   // ==================== 通用工具函数 ====================
@@ -437,31 +457,61 @@
   }
 
   function isGenerating() {
+    const SIDENAV_ANCESTOR =
+      'bard-sidenav, side-navigation-content, conversations-list, gem-nav-list-item, [data-test-id="conversation"]';
+
     const stopCandidates = document.querySelectorAll(
       'button[aria-label*="Stop"], button[aria-label*="停止"], .stop-icon, button[data-test-id="stop-button"]'
     );
     for (const el of stopCandidates) {
-      if (!el.closest('#gemini-aa-root') && isElementVisible(el)) {
+      if (!el.closest('#gemini-aa-root') && !el.closest(SIDENAV_ANCESTOR) && isElementVisible(el)) {
         return true;
       }
     }
-    if (document.querySelector('model-response[aria-busy="true"], .response-streaming')) {
-      return true;
+
+    const streamingEls = document.querySelectorAll('model-response[aria-busy="true"], .response-streaming');
+    for (const el of streamingEls) {
+      if (!el.closest(SIDENAV_ANCESTOR) && isElementVisible(el)) {
+        return true;
+      }
     }
-    // 任务模式兼容：检查侧边栏当前会话的 remy-goal-status-badge 是否仍在转圈运行
-    if (isCurrentConversationTaskRunning()) {
-      return true;
-    }
-    // 任务模式兼容：检查主内容区是否存在正在运行的任务进度条/状态徽章
-    const mainArea = document.querySelector('chat-window, main, .conversation-container');
-    if (mainArea) {
-      const taskSpinners = mainArea.querySelectorAll(
+
+    // 任务模式兼容：仅检查当前聊天内容区（严格排除侧边栏！注意 <main> 会包裹整个侧边栏）
+    const chatArea =
+      document.querySelector('chat-window') || document.querySelector('.conversation-container');
+    if (chatArea) {
+      const taskSpinners = chatArea.querySelectorAll(
         'spark-task-progress [aria-busy="true"], remy-goal-status-badge gem-icon.in-progress, remy-goal-status-badge gem-icon.spinning, [data-test-id*="task-running"], [data-test-id*="in-progress"]'
       );
       for (const el of taskSpinners) {
-        if (!el.closest('#gemini-aa-root') && isElementVisible(el)) {
+        if (!el.closest('#gemini-aa-root') && !el.closest(SIDENAV_ANCESTOR) && isElementVisible(el)) {
           return true;
         }
+      }
+    }
+
+    // 侧边栏兜底：仅检查「当前会话 ID」对应的侧边栏条目是否仍在转圈运行
+    // 若输入区明确处于空闲态（无停止按钮、显示语音/发送按钮）且最后一条回复已有评价操作栏，防止侧边栏残留图标误判
+    if (isCurrentConversationTaskRunning()) {
+      const composer = document.querySelector('input-area-v2, .input-area-container, fieldset.input-area');
+      const hasIdleComposerBtn = Boolean(
+        composer &&
+          [...composer.querySelectorAll('button')].some(
+            (b) =>
+              isElementVisible(b) &&
+              /语音输入|dictate|发送|send/i.test(b.getAttribute('aria-label') || '')
+          )
+      );
+      const responses = document.querySelectorAll('model-response, .response-container');
+      const lastResp = responses.length > 0 ? responses[responses.length - 1] : null;
+      const lastRespHasFeedback = Boolean(
+        lastResp &&
+          lastResp.querySelector(
+            'button[aria-label*="答得好"], button[aria-label*="Good response"], button[aria-label*="答得不好"], button[aria-label*="Bad response"]'
+          )
+      );
+      if (!(hasIdleComposerBtn && lastRespHasFeedback)) {
+        return true;
       }
     }
     return false;
@@ -1648,6 +1698,10 @@
     decisionInFlightKey = '';
     needsHumanChoice = false;
     editingItemId = null;
+    if (isNewChatPath(nextPath)) {
+      taskModeAppliedForSession = false;
+    }
+    closePromptPicker(false);
     if (pendingContinueTimer) {
       clearTimeout(pendingContinueTimer);
       pendingContinueTimer = null;
@@ -2379,6 +2433,259 @@
         border-color: rgba(242, 139, 130, 0.6);
         color: #f28b82;
       }
+
+      /* 双空格快捷提示词菜单 */
+      #gemini-aa-prompt-picker {
+        position: fixed;
+        z-index: 100000;
+        left: 50%;
+        transform: translateX(-50%);
+        bottom: 130px;
+        width: min(640px, calc(100vw - 36px));
+        max-height: 58vh;
+        display: none;
+        flex-direction: column;
+        border-radius: 14px;
+        border: 1px solid rgba(138, 180, 248, 0.42);
+        background: rgba(22, 24, 30, 0.97);
+        backdrop-filter: blur(14px);
+        box-shadow: 0 14px 40px rgba(0,0,0,0.52);
+        overflow: hidden;
+        font-size: 12px;
+      }
+      #gemini-aa-prompt-picker.open { display: flex; }
+      .gaa-pp-top {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        padding: 8px 10px;
+        border-bottom: 1px solid rgba(255,255,255,0.09);
+        background: rgba(255,255,255,0.02);
+      }
+      .gaa-pp-search {
+        flex: 1;
+        min-width: 120px;
+        padding: 5px 9px;
+        border-radius: 8px;
+        border: 1px solid rgba(255,255,255,0.16);
+        background: rgba(14, 15, 20, 0.92);
+        color: #e8eaed;
+        font-size: 12px;
+        outline: none;
+      }
+      .gaa-pp-search:focus { border-color: rgba(138, 180, 248, 0.72); }
+      .gaa-pp-cats {
+        display: flex;
+        align-items: center;
+        gap: 5px;
+        padding: 6px 10px;
+        border-bottom: 1px solid rgba(255,255,255,0.07);
+        overflow-x: auto;
+        flex-shrink: 0;
+      }
+      .gaa-pp-cat {
+        border: 1px solid rgba(255,255,255,0.14);
+        background: rgba(255,255,255,0.05);
+        color: #bdc1c6;
+        border-radius: 999px;
+        padding: 2px 9px;
+        font-size: 11px;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      .gaa-pp-cat.active {
+        background: rgba(138, 180, 248, 0.24);
+        border-color: rgba(138, 180, 248, 0.65);
+        color: #8ab4f8;
+      }
+      .gaa-pp-list {
+        overflow-y: auto;
+        padding: 6px;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+      .gaa-pp-item {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 7px 9px;
+        border-radius: 9px;
+        border: 1px solid transparent;
+        background: rgba(255,255,255,0.03);
+        cursor: pointer;
+        transition: background 0.1s ease, border-color 0.1s ease;
+      }
+      .gaa-pp-item:hover, .gaa-pp-item.active {
+        background: rgba(138, 180, 248, 0.16);
+        border-color: rgba(138, 180, 248, 0.48);
+      }
+      .gaa-pp-item-main { flex: 1; min-width: 0; }
+      .gaa-pp-item-head {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        margin-bottom: 2px;
+        flex-wrap: wrap;
+      }
+      .gaa-pp-idx {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-width: 17px;
+        height: 17px;
+        padding: 0 4px;
+        border-radius: 5px;
+        background: rgba(255,255,255,0.1);
+        color: #9aa0a6;
+        font-size: 10px;
+        font-weight: 600;
+      }
+      .gaa-pp-title { font-weight: 600; color: #e8eaed; font-size: 12px; }
+      .gaa-pp-tag {
+        font-size: 10px;
+        padding: 1px 6px;
+        border-radius: 999px;
+        background: rgba(138, 180, 248, 0.16);
+        color: #8ab4f8;
+      }
+      .gaa-pp-tag.send { background: rgba(129, 201, 149, 0.2); color: #81c995; }
+      .gaa-pp-preview {
+        color: #9aa0a6;
+        font-size: 11px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .gaa-pp-foot {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 5px 10px;
+        border-top: 1px solid rgba(255,255,255,0.08);
+        font-size: 10px;
+        color: #9aa0a6;
+        background: rgba(255,255,255,0.02);
+      }
+
+      /* 自定义提示词管理弹窗 */
+      #gemini-aa-prompt-modal {
+        position: fixed;
+        inset: 0;
+        z-index: 100005;
+        background: rgba(0, 0, 0, 0.58);
+        backdrop-filter: blur(4px);
+        display: none;
+        align-items: center;
+        justify-content: center;
+        padding: 18px;
+      }
+      #gemini-aa-prompt-modal.open { display: flex; }
+      .gaa-pm-card {
+        width: min(820px, 96vw);
+        max-height: 86vh;
+        display: flex;
+        flex-direction: column;
+        border-radius: 16px;
+        border: 1px solid rgba(255,255,255,0.16);
+        background: rgba(24, 26, 32, 0.98);
+        box-shadow: 0 20px 56px rgba(0,0,0,0.6);
+        overflow: hidden;
+        font-size: 12px;
+        color: #e8eaed;
+      }
+      .gaa-pm-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 12px 14px;
+        border-bottom: 1px solid rgba(255,255,255,0.1);
+        flex-wrap: wrap;
+      }
+      .gaa-pm-body {
+        display: grid;
+        grid-template-columns: 1.15fr 1fr;
+        gap: 12px;
+        padding: 12px 14px;
+        overflow-y: auto;
+        min-height: 360px;
+      }
+      @media (max-width: 720px) {
+        .gaa-pm-body { grid-template-columns: 1fr; }
+      }
+      .gaa-pm-col {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        min-width: 0;
+      }
+      .gaa-pm-list {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        overflow-y: auto;
+        max-height: 58vh;
+        padding-right: 2px;
+      }
+      .gaa-pm-row {
+        padding: 8px 10px;
+        border-radius: 10px;
+        border: 1px solid rgba(255,255,255,0.1);
+        background: rgba(255,255,255,0.035);
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+      }
+      .gaa-pm-row.editing {
+        border-color: rgba(138, 180, 248, 0.65);
+        background: rgba(138, 180, 248, 0.1);
+      }
+      .gaa-pm-form {
+        padding: 10px 12px;
+        border-radius: 12px;
+        border: 1px solid rgba(255,255,255,0.12);
+        background: rgba(255,255,255,0.03);
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+      .gaa-pm-input, .gaa-pm-textarea {
+        width: 100%;
+        box-sizing: border-box;
+        padding: 6px 9px;
+        border-radius: 8px;
+        border: 1px solid rgba(255,255,255,0.16);
+        background: rgba(14, 15, 20, 0.92);
+        color: #e8eaed;
+        font-size: 12px;
+        font-family: inherit;
+      }
+      .gaa-pm-textarea {
+        min-height: 150px;
+        resize: vertical;
+        line-height: 1.5;
+      }
+      .gaa-pm-input:focus, .gaa-pm-textarea:focus {
+        outline: none;
+        border-color: rgba(138, 180, 248, 0.72);
+      }
+      .gaa-pm-checks {
+        display: flex;
+        align-items: center;
+        gap: 14px;
+        flex-wrap: wrap;
+        font-size: 11px;
+        color: #bdc1c6;
+      }
+      .gaa-pm-checks label {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        cursor: pointer;
+      }
       .gaa-q-list {
         max-height: 220px;
         overflow-y: auto;
@@ -3079,6 +3386,14 @@
         label: '标签页标题显示运行状态',
         key: 'titleStatusEnabled',
       },
+      {
+        label: '双空格唤出自定义提示词菜单',
+        key: 'promptMenuEnabled',
+      },
+      {
+        label: '新对话默认自动切换「任务」模式',
+        key: 'autoTaskModeOnNewChat',
+      },
     ];
 
     for (const item of toggles) {
@@ -3102,6 +3417,9 @@
           applyCompactTheme();
           window.setTimeout(positionQueueDock, 200);
         }
+        if (item.key === 'autoTaskModeOnNewChat' && settings.autoTaskModeOnNewChat) {
+          taskModeAppliedForSession = false;
+        }
         saveSettings();
         renderQueueDock();
         markInjected();
@@ -3112,6 +3430,33 @@
       row.appendChild(btn);
       popoverEl.appendChild(row);
     }
+
+    // 快捷提示词管理入口按钮
+    const promptEntryRow = document.createElement('div');
+    promptEntryRow.style.cssText = 'display:flex;gap:6px;margin:6px 0 8px;';
+    const openMgrBtn = document.createElement('button');
+    openMgrBtn.type = 'button';
+    openMgrBtn.className = 'gaa-btn active';
+    openMgrBtn.style.cssText = 'flex:1;padding:4px 8px;text-align:center;';
+    openMgrBtn.textContent = `📝 管理自定义提示词（${customPrompts.length} 条）`;
+    openMgrBtn.addEventListener('click', () => {
+      popoverOpen = false;
+      if (popoverEl) popoverEl.classList.remove('open');
+      openPromptManager();
+    });
+    const quickOpenBtn = document.createElement('button');
+    quickOpenBtn.type = 'button';
+    quickOpenBtn.className = 'gaa-btn';
+    quickOpenBtn.style.cssText = 'padding:4px 8px;';
+    quickOpenBtn.textContent = '⚡ 选词';
+    quickOpenBtn.title = '立即打开快捷提示词菜单（输入框连按两次空格也可唤出）';
+    quickOpenBtn.addEventListener('click', () => {
+      popoverOpen = false;
+      if (popoverEl) popoverEl.classList.remove('open');
+      openPromptPicker(getEditor(), false);
+    });
+    promptEntryRow.append(openMgrBtn, quickOpenBtn);
+    popoverEl.appendChild(promptEntryRow);
 
     // Decision 模型配置区（仅开启时展开，配置仅存本机 localStorage）
     if (settings.decisionEnabled) {
@@ -3375,10 +3720,1190 @@
   }
 
   // ==================== 主扫描循环 ====================
+  // ==================== 模块 7：新对话默认自动切换「任务」模式 ====================
+  function isNewChatPath(pathname) {
+    const p = pathname || location.pathname || '';
+    return /^\/(?:u\/\d+\/)?app\/?$/i.test(p);
+  }
+
+  function isSegmentedButtonSelected(btn) {
+    if (!btn) {
+      return false;
+    }
+    if (
+      btn.getAttribute('aria-pressed') === 'true' ||
+      btn.getAttribute('aria-checked') === 'true' ||
+      btn.getAttribute('aria-selected') === 'true'
+    ) {
+      return true;
+    }
+    const cls = typeof btn.className === 'string' ? btn.className : '';
+    if (/\b(?:selected|active|checked|mdc-tab--active|mat-mdc-button-toggle-checked|gem-segmented-button-action-selected)\b/i.test(cls)) {
+      return true;
+    }
+    const parent = btn.parentElement;
+    if (parent) {
+      const pCls = typeof parent.className === 'string' ? parent.className : '';
+      if (
+        parent.getAttribute('aria-pressed') === 'true' ||
+        parent.getAttribute('aria-checked') === 'true' ||
+        /\b(?:selected|active|checked|gem-segmented-button-selected)\b/i.test(pCls)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function ensureTaskModeOnNewChat() {
+    if (!settings.autoTaskModeOnNewChat) {
+      return;
+    }
+    if (taskModeAppliedForSession) {
+      return;
+    }
+    if (!isNewChatPath(location.pathname)) {
+      return;
+    }
+    if (getUserQueryCount() > 0) {
+      taskModeAppliedForSession = true;
+      return;
+    }
+    const composer =
+      document.querySelector('input-area-v2, .input-area-container, fieldset.input-area') ||
+      document.querySelector('chat-window');
+    if (!composer) {
+      return;
+    }
+    const segBtns = composer.querySelectorAll(
+      'button.gem-segmented-button-action, .gem-segmented-button-action'
+    );
+    if (!segBtns || segBtns.length === 0) {
+      return;
+    }
+    let taskBtn = null;
+    for (const btn of segBtns) {
+      if (!isElementVisible(btn)) {
+        continue;
+      }
+      const txt = normalizeText(btn).toLowerCase();
+      if (txt === '任务' || txt === 'task' || txt === 'tasks') {
+        taskBtn = btn;
+        break;
+      }
+    }
+    if (!taskBtn) {
+      return;
+    }
+    if (isSegmentedButtonSelected(taskBtn)) {
+      taskModeAppliedForSession = true;
+      return;
+    }
+    if (isButtonEnabled(taskBtn)) {
+      taskModeAppliedForSession = true;
+      triggerClick(taskBtn);
+      console.info('[Gemini Auto Allow] 新对话已自动切换到「任务」模式');
+    }
+  }
+
+  // ==================== 模块 8：双空格自定义提示词快捷菜单与管理 ====================
+  const DEFAULT_CUSTOM_PROMPTS = [
+    {
+      id: 'p_default_mac',
+      title: '调用 @Mac 本地执行',
+      category: '常用',
+      shortcut: 'mac',
+      content: '@Mac ',
+      pinned: true,
+      autoSend: false,
+      useCount: 0,
+      updatedAt: 1,
+    },
+    {
+      id: 'p_default_plan',
+      title: '直接给根因与可执行方案',
+      category: '常用',
+      shortcut: 'plan',
+      content: '请直接给出根因分析、核心结论与一步步可执行的落地方案，避免空泛套话。',
+      pinned: false,
+      autoSend: false,
+      useCount: 0,
+      updatedAt: 2,
+    },
+    {
+      id: 'p_default_verify',
+      title: '继续推进并端到端验收',
+      category: '任务',
+      shortcut: 'verify',
+      content: '请继续推进剩余步骤，完成后做端到端真实验证并汇报结果。',
+      pinned: false,
+      autoSend: false,
+      useCount: 0,
+      updatedAt: 3,
+    },
+  ];
+
+  function loadCustomPrompts() {
+    try {
+      const raw = localStorage.getItem(STORAGE_PROMPTS_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          customPrompts = parsed
+            .filter((p) => p && typeof p.content === 'string')
+            .map((p, i) => ({
+              id: p.id || `p_${Date.now()}_${i}`,
+              title: String(p.title || '未命名提示词').trim(),
+              category: String(p.category || '常用').trim() || '常用',
+              shortcut: String(p.shortcut || '').trim(),
+              content: String(p.content || ''),
+              pinned: Boolean(p.pinned),
+              autoSend: Boolean(p.autoSend),
+              useCount: Number(p.useCount) || 0,
+              updatedAt: Number(p.updatedAt) || Date.now(),
+            }));
+          return;
+        }
+      }
+    } catch (_) {
+      // 忽略存储异常
+    }
+    customPrompts = DEFAULT_CUSTOM_PROMPTS.map((p) => ({ ...p }));
+    saveCustomPrompts();
+  }
+
+  function saveCustomPrompts() {
+    try {
+      localStorage.setItem(STORAGE_PROMPTS_KEY, JSON.stringify(customPrompts));
+    } catch (_) {
+      // 忽略存储异常
+    }
+  }
+
+  function getSortedPrompts() {
+    return [...customPrompts].sort((a, b) => {
+      if (Boolean(a.pinned) !== Boolean(b.pinned)) {
+        return a.pinned ? -1 : 1;
+      }
+      if ((b.useCount || 0) !== (a.useCount || 0)) {
+        return (b.useCount || 0) - (a.useCount || 0);
+      }
+      return (b.updatedAt || 0) - (a.updatedAt || 0);
+    });
+  }
+
+  function getPromptCategories() {
+    const set = new Set(['全部']);
+    for (const p of customPrompts) {
+      if (p.category) {
+        set.add(p.category);
+      }
+    }
+    return [...set];
+  }
+
+  function getFilteredPrompts(query, category) {
+    const q = (query || '').trim().toLowerCase();
+    const cat = category || '全部';
+    return getSortedPrompts().filter((p) => {
+      if (cat !== '全部' && p.category !== cat) {
+        return false;
+      }
+      if (!q) {
+        return true;
+      }
+      return (
+        (p.title || '').toLowerCase().includes(q) ||
+        (p.category || '').toLowerCase().includes(q) ||
+        (p.shortcut || '').toLowerCase().includes(q) ||
+        (p.content || '').toLowerCase().includes(q)
+      );
+    });
+  }
+
+  function placeCaretAtEnd(editor) {
+    if (!editor) {
+      return;
+    }
+    try {
+      editor.focus();
+      if (editor.tagName === 'TEXTAREA' || editor.tagName === 'INPUT') {
+        const len = editor.value.length;
+        editor.setSelectionRange(len, len);
+        return;
+      }
+      const sel = window.getSelection();
+      if (!sel) {
+        return;
+      }
+      const range = document.createRange();
+      range.selectNodeContents(editor);
+      range.collapse(false);
+      sel.removeAllRanges();
+      sel.addRange(range);
+    } catch (_) {
+      // 忽略选区异常
+    }
+  }
+
+  function removeOnePrecedingSpace(editor) {
+    if (!editor) {
+      return;
+    }
+    try {
+      if (editor.tagName === 'TEXTAREA' || editor.tagName === 'INPUT') {
+        const pos = editor.selectionStart;
+        if (typeof pos === 'number' && pos > 0 && editor.value[pos - 1] === ' ') {
+          editor.value = editor.value.slice(0, pos - 1) + editor.value.slice(pos);
+          editor.setSelectionRange(pos - 1, pos - 1);
+          editor.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        return;
+      }
+      const sel = window.getSelection();
+      if (!sel || sel.rangeCount === 0) {
+        return;
+      }
+      const range = sel.getRangeAt(0);
+      if (!range.collapsed) {
+        return;
+      }
+      const container = range.startContainer;
+      const offset = range.startOffset;
+      if (container.nodeType === Node.TEXT_NODE && offset > 0) {
+        const ch = container.textContent[offset - 1];
+        if (ch === ' ' || ch === '\u00A0') {
+          container.deleteData(offset - 1, 1);
+          const nextRange = document.createRange();
+          nextRange.setStart(container, offset - 1);
+          nextRange.collapse(true);
+          sel.removeAllRanges();
+          sel.addRange(nextRange);
+          editor.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+      }
+    } catch (_) {
+      // 忽略删除空格异常
+    }
+  }
+
+  function insertPromptIntoEditor(promptItem, forceSend) {
+    const editor = promptPickerSavedEditor || getEditor();
+    if (!editor || !promptItem) {
+      return;
+    }
+    const rawContent = String(promptItem.content || '');
+    const hasCursorToken = rawContent.includes('{{cursor}}');
+    const finalContent = rawContent.replace('{{cursor}}', '');
+
+    promptItem.useCount = (Number(promptItem.useCount) || 0) + 1;
+    promptItem.updatedAt = Date.now();
+    saveCustomPrompts();
+
+    try {
+      editor.focus();
+    } catch (_) {
+      // 忽略聚焦异常
+    }
+
+    const existing = getEditorRawText(editor);
+    if (!existing) {
+      setEditorText(editor, finalContent);
+      placeCaretAtEnd(editor);
+    } else if (editor.tagName === 'TEXTAREA' || editor.tagName === 'INPUT') {
+      const start = typeof editor.selectionStart === 'number' ? editor.selectionStart : editor.value.length;
+      const end = typeof editor.selectionEnd === 'number' ? editor.selectionEnd : start;
+      editor.value = editor.value.slice(0, start) + finalContent + editor.value.slice(end);
+      const caret = hasCursorToken ? start + rawContent.indexOf('{{cursor}}') : start + finalContent.length;
+      editor.setSelectionRange(caret, caret);
+      editor.dispatchEvent(new Event('input', { bubbles: true }));
+      editor.dispatchEvent(new Event('change', { bubbles: true }));
+    } else {
+      // Quill / contenteditable：尽量在原光标处插入；若选区已失效则追加到末尾
+      let insertedViaRange = false;
+      try {
+        const sel = window.getSelection();
+        if (promptPickerSavedRange && editor.contains(promptPickerSavedRange.startContainer)) {
+          sel.removeAllRanges();
+          sel.addRange(promptPickerSavedRange);
+          if (!finalContent.includes('\n')) {
+            const range = sel.getRangeAt(0);
+            range.deleteContents();
+            const textNode = document.createTextNode(finalContent);
+            range.insertNode(textNode);
+            const caretOffset = hasCursorToken ? rawContent.indexOf('{{cursor}}') : finalContent.length;
+            const afterRange = document.createRange();
+            afterRange.setStart(textNode, caretOffset);
+            afterRange.collapse(true);
+            sel.removeAllRanges();
+            sel.addRange(afterRange);
+            editor.classList.remove('ql-blank');
+            editor.dispatchEvent(
+              new InputEvent('input', {
+                bubbles: true,
+                cancelable: true,
+                inputType: 'insertText',
+                data: finalContent,
+              })
+            );
+            insertedViaRange = true;
+          }
+        }
+      } catch (_) {
+        insertedViaRange = false;
+      }
+      if (!insertedViaRange) {
+        const sep = existing.endsWith('\n') || existing.endsWith(' ') ? '' : '\n';
+        setEditorText(editor, `${existing}${sep}${finalContent}`);
+        placeCaretAtEnd(editor);
+      }
+    }
+
+    const shouldSend = typeof forceSend === 'boolean' ? forceSend : Boolean(promptItem.autoSend);
+    if (shouldSend) {
+      window.setTimeout(() => {
+        const curEditor = getEditor();
+        if (!curEditor) return;
+        if (shouldInterceptForQueue(false)) {
+          const txt = getEditorRawText(curEditor);
+          if (txt) {
+            clearEditor(curEditor);
+            enqueuePrompt(txt);
+          }
+          return;
+        }
+        const sendBtn = getSendButton();
+        if (sendBtn && isButtonEnabled(sendBtn)) {
+          triggerClick(sendBtn);
+        }
+      }, 90);
+    }
+  }
+
+  function ensurePromptUI() {
+    ensureUI();
+    if (!uiRoot) {
+      return;
+    }
+    if (!promptPickerEl) {
+      promptPickerEl = document.createElement('div');
+      promptPickerEl.id = 'gemini-aa-prompt-picker';
+      uiRoot.appendChild(promptPickerEl);
+    }
+    if (!promptManagerEl) {
+      promptManagerEl = document.createElement('div');
+      promptManagerEl.id = 'gemini-aa-prompt-modal';
+      promptManagerEl.addEventListener('click', (e) => {
+        if (e.target === promptManagerEl) {
+          closePromptManager();
+        }
+      });
+      uiRoot.appendChild(promptManagerEl);
+    }
+  }
+
+  function positionPromptPicker() {
+    if (!promptPickerEl || !promptPickerOpen) {
+      return;
+    }
+    const anchor =
+      document.querySelector('input-area-v2, .input-area-container, rich-textarea') ||
+      getEditor();
+    if (anchor) {
+      const rect = anchor.getBoundingClientRect();
+      if (rect.width > 120 && rect.top > 80 && rect.top < window.innerHeight) {
+        const bottomPx = Math.max(96, Math.round(window.innerHeight - rect.top + 14));
+        const centerX = Math.round(rect.left + rect.width / 2);
+        promptPickerEl.style.bottom = `${bottomPx}px`;
+        promptPickerEl.style.left = `${centerX}px`;
+        promptPickerEl.style.transform = 'translateX(-50%)';
+        promptPickerEl.style.width = `${Math.min(680, Math.max(360, Math.round(rect.width)))}px`;
+        return;
+      }
+    }
+    promptPickerEl.style.bottom = '130px';
+    promptPickerEl.style.left = '50%';
+    promptPickerEl.style.transform = 'translateX(-50%)';
+  }
+
+  function openPromptPicker(editor, removeLeadingSpace) {
+    ensurePromptUI();
+    if (!promptPickerEl) {
+      return;
+    }
+    promptPickerSavedEditor = editor || getEditor();
+    if (removeLeadingSpace && promptPickerSavedEditor) {
+      removeOnePrecedingSpace(promptPickerSavedEditor);
+    }
+    try {
+      const sel = window.getSelection();
+      if (sel && sel.rangeCount > 0) {
+        promptPickerSavedRange = sel.getRangeAt(0).cloneRange();
+      } else {
+        promptPickerSavedRange = null;
+      }
+    } catch (_) {
+      promptPickerSavedRange = null;
+    }
+    promptPickerQuery = '';
+    promptPickerCategory = '全部';
+    promptPickerActiveIdx = 0;
+    promptPickerOpen = true;
+    promptPickerEl.classList.add('open');
+    renderPromptPicker(true);
+    positionPromptPicker();
+  }
+
+  function closePromptPicker(refocusEditor) {
+    if (!promptPickerOpen) {
+      return;
+    }
+    promptPickerOpen = false;
+    if (promptPickerEl) {
+      promptPickerEl.classList.remove('open');
+    }
+    if (refocusEditor) {
+      const ed = promptPickerSavedEditor || getEditor();
+      if (ed) {
+        try {
+          ed.focus();
+          if (promptPickerSavedRange && ed.contains(promptPickerSavedRange.startContainer)) {
+            const sel = window.getSelection();
+            if (sel) {
+              sel.removeAllRanges();
+              sel.addRange(promptPickerSavedRange);
+            }
+          }
+        } catch (_) {
+          // 忽略恢复焦点异常
+        }
+      }
+    }
+  }
+
+  function renderPromptPicker(focusSearch) {
+    if (!promptPickerEl || !promptPickerOpen) {
+      return;
+    }
+    const filtered = getFilteredPrompts(promptPickerQuery, promptPickerCategory);
+    if (promptPickerActiveIdx >= filtered.length) {
+      promptPickerActiveIdx = Math.max(0, filtered.length - 1);
+    }
+
+    let searchInput = promptPickerEl.querySelector('.gaa-pp-search');
+    if (!searchInput) {
+      promptPickerEl.replaceChildren();
+      const top = document.createElement('div');
+      top.className = 'gaa-pp-top';
+
+      const badge = document.createElement('span');
+      badge.style.cssText = 'font-weight:600;color:#8ab4f8;white-space:nowrap;';
+      badge.textContent = '⚡ 快捷提示词';
+
+      searchInput = document.createElement('input');
+      searchInput.type = 'text';
+      searchInput.className = 'gaa-pp-search';
+      searchInput.placeholder = '输入关键词筛选（↑↓选择 / Enter插入 / Shift+Enter直发 / 1-9快选）';
+      searchInput.addEventListener('input', () => {
+        promptPickerQuery = searchInput.value;
+        promptPickerActiveIdx = 0;
+        renderPromptPickerListOnly();
+      });
+      searchInput.addEventListener('keydown', (e) => {
+        e.stopPropagation();
+        const items = getFilteredPrompts(promptPickerQuery, promptPickerCategory);
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          closePromptPicker(true);
+          return;
+        }
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          if (items.length > 0) {
+            promptPickerActiveIdx = (promptPickerActiveIdx + 1) % items.length;
+            renderPromptPickerListOnly();
+          }
+          return;
+        }
+        if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          if (items.length > 0) {
+            promptPickerActiveIdx = (promptPickerActiveIdx - 1 + items.length) % items.length;
+            renderPromptPickerListOnly();
+          }
+          return;
+        }
+        if (e.key === 'Enter' || e.key === 'Tab') {
+          if (items.length > 0) {
+            e.preventDefault();
+            const chosen = items[promptPickerActiveIdx] || items[0];
+            const forceSend = e.key === 'Enter' && e.shiftKey ? true : e.key === 'Tab' ? false : undefined;
+            closePromptPicker(false);
+            insertPromptIntoEditor(chosen, forceSend);
+          }
+          return;
+        }
+        if (!promptPickerQuery && /^[1-9]$/.test(e.key) && !e.ctrlKey && !e.metaKey && !e.altKey) {
+          const idx = Number(e.key) - 1;
+          if (items[idx]) {
+            e.preventDefault();
+            closePromptPicker(false);
+            insertPromptIntoEditor(items[idx], e.shiftKey ? true : undefined);
+          }
+        }
+      });
+
+      const mgrBtn = document.createElement('button');
+      mgrBtn.type = 'button';
+      mgrBtn.className = 'gaa-btn active';
+      mgrBtn.textContent = '⚙️ 管理';
+      mgrBtn.title = '打开自定义提示词管理面板';
+      mgrBtn.addEventListener('click', () => {
+        closePromptPicker(false);
+        openPromptManager();
+      });
+
+      const closeBtn = document.createElement('button');
+      closeBtn.type = 'button';
+      closeBtn.className = 'gaa-icon-btn';
+      closeBtn.textContent = '×';
+      closeBtn.title = '关闭 (Esc)';
+      closeBtn.addEventListener('click', () => closePromptPicker(true));
+
+      top.append(badge, searchInput, mgrBtn, closeBtn);
+
+      const catsEl = document.createElement('div');
+      catsEl.className = 'gaa-pp-cats';
+
+      const listEl = document.createElement('div');
+      listEl.className = 'gaa-pp-list';
+
+      const foot = document.createElement('div');
+      foot.className = 'gaa-pp-foot';
+      const footLeft = document.createElement('span');
+      footLeft.textContent = '双空格唤出 · Enter 填入 · Shift+Enter 填入并发送 · Tab 仅填入 · Esc 关闭';
+      const footRight = document.createElement('span');
+      footRight.textContent = '点击 ⚙️ 可增删改/导入导出';
+      foot.append(footLeft, footRight);
+
+      promptPickerEl.append(top, catsEl, listEl, foot);
+    }
+
+    searchInput.value = promptPickerQuery;
+    renderPromptPickerCatsAndList();
+    if (focusSearch) {
+      window.setTimeout(() => {
+        try {
+          searchInput.focus();
+        } catch (_) {
+          // 忽略聚焦异常
+        }
+      }, 0);
+    }
+  }
+
+  function renderPromptPickerCatsAndList() {
+    if (!promptPickerEl) {
+      return;
+    }
+    const catsEl = promptPickerEl.querySelector('.gaa-pp-cats');
+    if (catsEl) {
+      catsEl.replaceChildren();
+      for (const cat of getPromptCategories()) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = `gaa-pp-cat ${cat === promptPickerCategory ? 'active' : ''}`;
+        btn.textContent = cat;
+        btn.addEventListener('click', () => {
+          promptPickerCategory = cat;
+          promptPickerActiveIdx = 0;
+          renderPromptPickerCatsAndList();
+        });
+        catsEl.appendChild(btn);
+      }
+    }
+    renderPromptPickerListOnly();
+  }
+
+  function renderPromptPickerListOnly() {
+    if (!promptPickerEl) {
+      return;
+    }
+    const listEl = promptPickerEl.querySelector('.gaa-pp-list');
+    if (!listEl) {
+      return;
+    }
+    listEl.replaceChildren();
+    const items = getFilteredPrompts(promptPickerQuery, promptPickerCategory);
+    if (items.length === 0) {
+      const empty = document.createElement('div');
+      empty.style.cssText = 'padding:18px 12px;text-align:center;color:#9aa0a6;';
+      empty.textContent = '没有匹配的提示词，点击右上角「⚙️ 管理」新增自定义提示词。';
+      listEl.appendChild(empty);
+      return;
+    }
+    if (promptPickerActiveIdx >= items.length) {
+      promptPickerActiveIdx = items.length - 1;
+    }
+    items.forEach((item, idx) => {
+      const row = document.createElement('div');
+      row.className = `gaa-pp-item ${idx === promptPickerActiveIdx ? 'active' : ''}`;
+      row.addEventListener('mouseenter', () => {
+        promptPickerActiveIdx = idx;
+        [...listEl.children].forEach((c, ci) => c.classList.toggle('active', ci === idx));
+      });
+      row.addEventListener('click', (e) => {
+        e.preventDefault();
+        closePromptPicker(false);
+        insertPromptIntoEditor(item, e.shiftKey ? true : undefined);
+      });
+
+      const main = document.createElement('div');
+      main.className = 'gaa-pp-item-main';
+
+      const head = document.createElement('div');
+      head.className = 'gaa-pp-item-head';
+      if (idx < 9) {
+        const idxSpan = document.createElement('span');
+        idxSpan.className = 'gaa-pp-idx';
+        idxSpan.textContent = String(idx + 1);
+        head.appendChild(idxSpan);
+      }
+      const titleSpan = document.createElement('span');
+      titleSpan.className = 'gaa-pp-title';
+      titleSpan.textContent = `${item.pinned ? '📌 ' : ''}${item.title}`;
+      head.appendChild(titleSpan);
+
+      if (item.category) {
+        const catTag = document.createElement('span');
+        catTag.className = 'gaa-pp-tag';
+        catTag.textContent = item.category;
+        head.appendChild(catTag);
+      }
+      if (item.shortcut) {
+        const scTag = document.createElement('span');
+        scTag.className = 'gaa-pp-tag';
+        scTag.style.cssText = 'background:rgba(255,255,255,0.08);color:#bdc1c6;';
+        scTag.textContent = `#${item.shortcut}`;
+        head.appendChild(scTag);
+      }
+      if (item.autoSend) {
+        const sendTag = document.createElement('span');
+        sendTag.className = 'gaa-pp-tag send';
+        sendTag.textContent = '⚡直发';
+        head.appendChild(sendTag);
+      }
+
+      const preview = document.createElement('div');
+      preview.className = 'gaa-pp-preview';
+      preview.textContent = item.content.replace(/\s+/g, ' ').trim();
+
+      main.append(head, preview);
+      row.appendChild(main);
+      listEl.appendChild(row);
+
+      if (idx === promptPickerActiveIdx) {
+        try {
+          row.scrollIntoView({ block: 'nearest' });
+        } catch (_) {
+          // 忽略滚动异常
+        }
+      }
+    });
+  }
+
+  function openPromptManager(editId) {
+    ensurePromptUI();
+    if (!promptManagerEl) {
+      return;
+    }
+    promptManagerOpen = true;
+    promptManagerEditingId = editId || null;
+    promptManagerEl.classList.add('open');
+    renderPromptManager();
+  }
+
+  function closePromptManager() {
+    promptManagerOpen = false;
+    promptManagerEditingId = null;
+    if (promptManagerEl) {
+      promptManagerEl.classList.remove('open');
+    }
+    if (popoverOpen) {
+      renderPopover();
+    }
+  }
+
+  function exportCustomPromptsJson() {
+    const payload = JSON.stringify(customPrompts, null, 2);
+    const blob = new Blob([payload], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    const d = new Date();
+    const stamp = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
+    a.href = url;
+    a.download = `gemini-custom-prompts-${stamp}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  function importCustomPromptsFromFile(file, onDone) {
+    if (!file) {
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const parsed = JSON.parse(String(reader.result || '[]'));
+        if (!Array.isArray(parsed)) {
+          alert('导入失败：JSON 顶层必须是数组格式。');
+          return;
+        }
+        let added = 0;
+        const existingKeys = new Set(customPrompts.map((p) => `${p.title}\u0000${p.content}`));
+        for (const item of parsed) {
+          if (!item || typeof item.content !== 'string' || !item.content.trim()) {
+            continue;
+          }
+          const title = String(item.title || '导入提示词').trim();
+          const key = `${title}\u0000${item.content}`;
+          if (existingKeys.has(key)) {
+            continue;
+          }
+          existingKeys.add(key);
+          customPrompts.push({
+            id: `p_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            title,
+            category: String(item.category || '常用').trim() || '常用',
+            shortcut: String(item.shortcut || '').trim(),
+            content: String(item.content),
+            pinned: Boolean(item.pinned),
+            autoSend: Boolean(item.autoSend),
+            useCount: Number(item.useCount) || 0,
+            updatedAt: Date.now(),
+          });
+          added += 1;
+        }
+        saveCustomPrompts();
+        if (onDone) onDone(added);
+      } catch (err) {
+        alert(`导入失败：${err?.message || 'JSON 解析错误'}`);
+      }
+    };
+    reader.readAsText(file, 'utf-8');
+  }
+
+  function renderPromptManager() {
+    if (!promptManagerEl || !promptManagerOpen) {
+      return;
+    }
+    promptManagerEl.replaceChildren();
+
+    const card = document.createElement('div');
+    card.className = 'gaa-pm-card';
+    card.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        closePromptManager();
+      }
+    });
+
+    // 顶栏
+    const header = document.createElement('div');
+    header.className = 'gaa-pm-header';
+    const hTitle = document.createElement('div');
+    hTitle.style.cssText = 'font-weight:700;font-size:14px;display:flex;align-items:center;gap:8px;';
+    hTitle.textContent = `📝 自定义提示词管理（共 ${customPrompts.length} 条）`;
+
+    const hOps = document.createElement('div');
+    hOps.style.cssText = 'display:flex;align-items:center;gap:6px;flex-wrap:wrap;';
+
+    const newBtn = document.createElement('button');
+    newBtn.type = 'button';
+    newBtn.className = 'gaa-btn active';
+    newBtn.textContent = '+ 新建提示词';
+    newBtn.addEventListener('click', () => {
+      promptManagerEditingId = null;
+      renderPromptManager();
+    });
+
+    const exportBtn = document.createElement('button');
+    exportBtn.type = 'button';
+    exportBtn.className = 'gaa-btn';
+    exportBtn.textContent = '📤 导出 JSON';
+    exportBtn.addEventListener('click', exportCustomPromptsJson);
+
+    const importInput = document.createElement('input');
+    importInput.type = 'file';
+    importInput.accept = '.json,application/json';
+    importInput.style.display = 'none';
+    importInput.addEventListener('change', () => {
+      const f = importInput.files && importInput.files[0];
+      if (f) {
+        importCustomPromptsFromFile(f, (added) => {
+          renderPromptManager();
+          alert(`导入完成：新增 ${added} 条提示词（重复项已自动跳过）。`);
+        });
+      }
+      importInput.value = '';
+    });
+
+    const importBtn = document.createElement('button');
+    importBtn.type = 'button';
+    importBtn.className = 'gaa-btn';
+    importBtn.textContent = '📥 导入 JSON';
+    importBtn.addEventListener('click', () => importInput.click());
+
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'gaa-btn';
+    closeBtn.textContent = '关闭';
+    closeBtn.addEventListener('click', closePromptManager);
+
+    hOps.append(newBtn, exportBtn, importBtn, importInput, closeBtn);
+    header.append(hTitle, hOps);
+    card.appendChild(header);
+
+    // 主体双栏：左列表 + 右编辑表单
+    const body = document.createElement('div');
+    body.className = 'gaa-pm-body';
+
+    // 左栏：搜索 + 列表
+    const leftCol = document.createElement('div');
+    leftCol.className = 'gaa-pm-col';
+
+    const searchBox = document.createElement('input');
+    searchBox.type = 'text';
+    searchBox.className = 'gaa-pm-input';
+    searchBox.placeholder = '搜索提示词标题、分类、关键词或正文...';
+    searchBox.value = promptManagerSearch;
+    searchBox.addEventListener('keydown', (e) => e.stopPropagation());
+
+    const listEl = document.createElement('div');
+    listEl.className = 'gaa-pm-list';
+
+    const renderList = () => {
+      listEl.replaceChildren();
+      const items = getFilteredPrompts(promptManagerSearch, '全部');
+      if (items.length === 0) {
+        const empty = document.createElement('div');
+        empty.style.cssText = 'padding:24px 10px;text-align:center;color:#9aa0a6;';
+        empty.textContent = '暂无匹配的提示词，可在右侧表单新建。';
+        listEl.appendChild(empty);
+        return;
+      }
+      for (const item of items) {
+        const row = document.createElement('div');
+        row.className = `gaa-pm-row ${promptManagerEditingId === item.id ? 'editing' : ''}`;
+
+        const topLine = document.createElement('div');
+        topLine.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:6px;';
+        const leftHead = document.createElement('div');
+        leftHead.style.cssText = 'display:flex;align-items:center;gap:5px;min-width:0;flex-wrap:wrap;';
+        const tSpan = document.createElement('span');
+        tSpan.style.cssText = 'font-weight:600;color:#e8eaed;';
+        tSpan.textContent = `${item.pinned ? '📌 ' : ''}${item.title}`;
+        leftHead.appendChild(tSpan);
+        if (item.category) {
+          const cTag = document.createElement('span');
+          cTag.className = 'gaa-pp-tag';
+          cTag.textContent = item.category;
+          leftHead.appendChild(cTag);
+        }
+        if (item.shortcut) {
+          const sTag = document.createElement('span');
+          sTag.className = 'gaa-pp-tag';
+          sTag.style.cssText = 'background:rgba(255,255,255,0.08);color:#bdc1c6;';
+          sTag.textContent = `#${item.shortcut}`;
+          leftHead.appendChild(sTag);
+        }
+        if (item.autoSend) {
+          const aTag = document.createElement('span');
+          aTag.className = 'gaa-pp-tag send';
+          aTag.textContent = '⚡直发';
+          leftHead.appendChild(aTag);
+        }
+
+        const ops = document.createElement('div');
+        ops.style.cssText = 'display:flex;align-items:center;gap:4px;flex-shrink:0;';
+
+        const useBtn = document.createElement('button');
+        useBtn.type = 'button';
+        useBtn.className = 'gaa-icon-btn merged-on';
+        useBtn.textContent = '填入';
+        useBtn.title = '立即填入当前输入框';
+        useBtn.addEventListener('click', () => {
+          closePromptManager();
+          insertPromptIntoEditor(item, false);
+        });
+
+        const pinBtn = document.createElement('button');
+        pinBtn.type = 'button';
+        pinBtn.className = `gaa-icon-btn ${item.pinned ? 'merged-on' : ''}`;
+        pinBtn.textContent = '📌';
+        pinBtn.title = item.pinned ? '取消置顶' : '置顶';
+        pinBtn.addEventListener('click', () => {
+          item.pinned = !item.pinned;
+          item.updatedAt = Date.now();
+          saveCustomPrompts();
+          renderList();
+        });
+
+        const editBtn = document.createElement('button');
+        editBtn.type = 'button';
+        editBtn.className = 'gaa-icon-btn';
+        editBtn.textContent = '✎';
+        editBtn.title = '编辑';
+        editBtn.addEventListener('click', () => {
+          promptManagerEditingId = item.id;
+          renderPromptManager();
+        });
+
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'gaa-icon-btn';
+        delBtn.textContent = '×';
+        delBtn.title = '删除';
+        delBtn.addEventListener('click', () => {
+          const idx = customPrompts.findIndex((x) => x.id === item.id);
+          if (idx >= 0) {
+            customPrompts.splice(idx, 1);
+            if (promptManagerEditingId === item.id) {
+              promptManagerEditingId = null;
+            }
+            saveCustomPrompts();
+            renderPromptManager();
+          }
+        });
+
+        ops.append(useBtn, pinBtn, editBtn, delBtn);
+        topLine.append(leftHead, ops);
+
+        const preview = document.createElement('div');
+        preview.style.cssText =
+          'font-size:11px;color:#9aa0a6;white-space:pre-wrap;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;line-height:1.45;';
+        preview.textContent = item.content;
+
+        row.append(topLine, preview);
+        listEl.appendChild(row);
+      }
+    };
+
+    searchBox.addEventListener('input', () => {
+      promptManagerSearch = searchBox.value;
+      renderList();
+    });
+    renderList();
+    leftCol.append(searchBox, listEl);
+
+    // 右栏：新建 / 编辑表单
+    const rightCol = document.createElement('div');
+    rightCol.className = 'gaa-pm-col';
+
+    const editingItem = promptManagerEditingId
+      ? customPrompts.find((p) => p.id === promptManagerEditingId) || null
+      : null;
+
+    const form = document.createElement('div');
+    form.className = 'gaa-pm-form';
+
+    const formTitle = document.createElement('div');
+    formTitle.style.cssText = 'font-weight:600;color:#8ab4f8;font-size:12px;';
+    formTitle.textContent = editingItem ? `编辑提示词：${editingItem.title}` : '新建自定义提示词';
+
+    const titleInput = document.createElement('input');
+    titleInput.type = 'text';
+    titleInput.className = 'gaa-pm-input';
+    titleInput.placeholder = '标题（例如：论文审稿 / 深度分析 / @Mac 执行）';
+    titleInput.value = editingItem ? editingItem.title : '';
+    titleInput.addEventListener('keydown', (e) => e.stopPropagation());
+
+    const metaRow = document.createElement('div');
+    metaRow.style.cssText = 'display:grid;grid-template-columns:1fr 1fr;gap:6px;';
+
+    const catInput = document.createElement('input');
+    catInput.type = 'text';
+    catInput.className = 'gaa-pm-input';
+    catInput.placeholder = '分类（默认：常用）';
+    catInput.value = editingItem ? editingItem.category : '常用';
+    catInput.addEventListener('keydown', (e) => e.stopPropagation());
+
+    const scInput = document.createElement('input');
+    scInput.type = 'text';
+    scInput.className = 'gaa-pm-input';
+    scInput.placeholder = '快捷关键词（可选，如 mac / rev）';
+    scInput.value = editingItem ? editingItem.shortcut : '';
+    scInput.addEventListener('keydown', (e) => e.stopPropagation());
+
+    metaRow.append(catInput, scInput);
+
+    const contentArea = document.createElement('textarea');
+    contentArea.className = 'gaa-pm-textarea';
+    contentArea.placeholder =
+      '输入完整提示词内容（支持多行；可用 {{cursor}} 标记插入后光标停留位置）...';
+    contentArea.value = editingItem ? editingItem.content : '';
+    contentArea.addEventListener('keydown', (e) => e.stopPropagation());
+
+    const checks = document.createElement('div');
+    checks.className = 'gaa-pm-checks';
+
+    const pinLbl = document.createElement('label');
+    const pinChk = document.createElement('input');
+    pinChk.type = 'checkbox';
+    pinChk.checked = editingItem ? Boolean(editingItem.pinned) : false;
+    pinLbl.append(pinChk, document.createTextNode('📌 置顶靠前显示'));
+
+    const sendLbl = document.createElement('label');
+    const sendChk = document.createElement('input');
+    sendChk.type = 'checkbox';
+    sendChk.checked = editingItem ? Boolean(editingItem.autoSend) : false;
+    sendLbl.append(sendChk, document.createTextNode('⚡ 选中后自动发送'));
+
+    checks.append(pinLbl, sendLbl);
+
+    const formBtns = document.createElement('div');
+    formBtns.style.cssText = 'display:flex;align-items:center;gap:8px;justify-content:flex-end;margin-top:4px;';
+
+    const statusMsg = document.createElement('span');
+    statusMsg.style.cssText = 'flex:1;font-size:11px;color:#81c995;';
+
+    const saveBtn = document.createElement('button');
+    saveBtn.type = 'button';
+    saveBtn.className = 'gaa-btn active';
+    saveBtn.style.cssText = 'padding:5px 14px;font-weight:600;';
+    saveBtn.textContent = editingItem ? '保存修改' : '添加到词库';
+    saveBtn.addEventListener('click', () => {
+      const title = titleInput.value.trim();
+      const content = contentArea.value;
+      if (!title || !content.trim()) {
+        statusMsg.style.color = '#f28b82';
+        statusMsg.textContent = '请填写标题和提示词正文';
+        return;
+      }
+      if (editingItem) {
+        editingItem.title = title;
+        editingItem.category = catInput.value.trim() || '常用';
+        editingItem.shortcut = scInput.value.trim();
+        editingItem.content = content;
+        editingItem.pinned = pinChk.checked;
+        editingItem.autoSend = sendChk.checked;
+        editingItem.updatedAt = Date.now();
+      } else {
+        customPrompts.push({
+          id: `p_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          title,
+          category: catInput.value.trim() || '常用',
+          shortcut: scInput.value.trim(),
+          content,
+          pinned: pinChk.checked,
+          autoSend: sendChk.checked,
+          useCount: 0,
+          updatedAt: Date.now(),
+        });
+      }
+      saveCustomPrompts();
+      promptManagerEditingId = null;
+      renderPromptManager();
+    });
+
+    if (editingItem) {
+      const cancelEditBtn = document.createElement('button');
+      cancelEditBtn.type = 'button';
+      cancelEditBtn.className = 'gaa-btn';
+      cancelEditBtn.textContent = '取消编辑';
+      cancelEditBtn.addEventListener('click', () => {
+        promptManagerEditingId = null;
+        renderPromptManager();
+      });
+      formBtns.append(statusMsg, cancelEditBtn, saveBtn);
+    } else {
+      formBtns.append(statusMsg, saveBtn);
+    }
+
+    const tip = document.createElement('div');
+    tip.style.cssText = 'font-size:11px;color:#9aa0a6;line-height:1.5;margin-top:2px;';
+    tip.textContent =
+      '💡 使用技巧：在 Gemini 输入框内快速连按两次空格（Space ×2）即可唤出快捷选词菜单；支持跨标签页实时同步，建议定期导出 JSON 备份。';
+
+    form.append(formTitle, titleInput, metaRow, contentArea, checks, formBtns, tip);
+    rightCol.appendChild(form);
+
+    body.append(leftCol, rightCol);
+    card.appendChild(body);
+    promptManagerEl.appendChild(card);
+  }
+
+  function setupPromptMenuListeners() {
+    // 在 Gemini 输入框内捕获「快速双空格」唤出自定义提示词菜单
+    document.addEventListener(
+      'keydown',
+      (e) => {
+        if (!settings.promptMenuEnabled || promptManagerOpen) {
+          return;
+        }
+        if (e.isComposing || e.keyCode === 229) {
+          return;
+        }
+        if (promptPickerOpen) {
+          if (e.key === 'Escape') {
+            e.preventDefault();
+            e.stopPropagation();
+            closePromptPicker(true);
+          }
+          return;
+        }
+        const editor = getEditor();
+        if (!editor) {
+          return;
+        }
+        const target = e.target;
+        if (!target || (target !== editor && !editor.contains(target))) {
+          return;
+        }
+        if (e.key === ' ' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
+          const now = Date.now();
+          if (lastSpaceEditor === editor && now - lastSpaceAt <= 420) {
+            e.preventDefault();
+            e.stopPropagation();
+            if (typeof e.stopImmediatePropagation === 'function') {
+              e.stopImmediatePropagation();
+            }
+            lastSpaceAt = 0;
+            lastSpaceEditor = null;
+            openPromptPicker(editor, true);
+            return;
+          }
+          lastSpaceAt = now;
+          lastSpaceEditor = editor;
+        } else if (e.key !== 'Shift' && e.key !== 'Control' && e.key !== 'Alt' && e.key !== 'Meta') {
+          lastSpaceAt = 0;
+          lastSpaceEditor = null;
+        }
+      },
+      true
+    );
+
+    // 多标签页词库实时同步
+    window.addEventListener('storage', (e) => {
+      if (e.key === STORAGE_PROMPTS_KEY) {
+        loadCustomPrompts();
+        if (promptPickerOpen) {
+          renderPromptPicker(false);
+        }
+        if (promptManagerOpen) {
+          renderPromptManager();
+        }
+      }
+    });
+  }
+
   function scan() {
     scanScheduled = false;
     onRouteChange();
     applyCompactTheme();
+    ensureTaskModeOnNewChat();
     collectConfirmationContainers().forEach(handleCard);
     flushStuckApprovalInput();
     checkSidebarApprovalFlags();
@@ -3423,9 +4948,11 @@
   }
 
   // ==================== 启动入口 ====================
+  loadCustomPrompts();
   loadQueueForCurrentChat();
   installRouteWatcher();
   setupQueueInputInterception();
+  setupPromptMenuListeners();
   initTabChannel();
   markInjected();
 
@@ -3434,15 +4961,39 @@
     if (closeBtn) {
       userClosedSidebar = true;
     }
+    // 用户手动点击「对话」模式时，尊重用户选择，本次新对话不再自动切回「任务」
+    const segBtn = e.target?.closest?.('button.gem-segmented-button-action');
+    if (segBtn && e.isTrusted) {
+      const segTxt = normalizeText(segBtn).toLowerCase();
+      if (segTxt === '对话' || segTxt === 'chat') {
+        taskModeAppliedForSession = true;
+      }
+    }
+    // 用户点击「发起新对话」按钮时，重置任务模式标记
+    const newChatBtn = e.target?.closest?.(
+      'a[aria-label*="新对话"], button[aria-label*="新对话"], a[aria-label*="New chat" i], button[aria-label*="New chat" i], [data-test-id="new-chat-button"]'
+    );
+    if (newChatBtn && e.isTrusted) {
+      taskModeAppliedForSession = false;
+    }
     if (popoverOpen && popoverEl && badgeBtn && !popoverEl.contains(e.target) && !badgeBtn.contains(e.target)) {
       popoverOpen = false;
       popoverEl.classList.remove('open');
+    }
+    if (
+      promptPickerOpen &&
+      promptPickerEl &&
+      !promptPickerEl.contains(e.target) &&
+      !(popoverEl && popoverEl.contains(e.target))
+    ) {
+      closePromptPicker(false);
     }
   });
   window.addEventListener('resize', () => {
     applySavedFixedPos(badgeBtn, 'badge');
     positionQueueDock();
     positionPopover();
+    positionPromptPicker();
   });
 
   const observer = new MutationObserver((mutations) => {
