@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Gemini MCP & Task Auto Always Allow (+ Prompt Queue & Multi-Tab)
 // @namespace    https://github.com/myh333777/gemini-auto-allow-userscript
-// @version      3.4.0
-// @description  自动放行 Gemini 工具/任务权限审批卡片；精准监测侧边栏 remy-goal-status-badge 小旗并后台打开/完工自动关闭；支持接入 vLLM Decision 模型智能判断“自动继续”还是“人工选择”（离线自动回退正则）；支持回车消息排队、紧凑窄窗主题与可拖动浮窗。
+// @version      3.5.0
+// @description  自动放行 Gemini 工具/任务权限审批卡片；兼容任务模式与普通聊天模式；精准监测侧边栏 remy-goal-status-badge 小旗并后台打开/完工自动关闭；接入 vLLM S1+S2 双系统（单 sk-vsr Key 开箱即用）智能判断自动继续/生成恰当回复/暂停待人工选择；支持回车消息排队、紧凑窄窗主题与可拖动浮窗。
 // @author       myh333777
 // @match        https://gemini.google.com/*
 // @homepageURL  https://github.com/myh333777/gemini-auto-allow-userscript
@@ -19,7 +19,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '3.4.0';
+  const SCRIPT_VERSION = '3.5.0';
   const STORAGE_SETTINGS_KEY = 'gemini_aa_settings_v3';
   const STORAGE_QUEUE_PREFIX = 'gemini_aa_queue_v3:';
   const STORAGE_OPENED_FLAGS_KEY = 'gemini_aa_opened_flags_v3';
@@ -43,18 +43,28 @@
   const AUTO_CLOSE_IDLE_MS = 15000; // 自动打开的任务标签在完工后持续空闲 15 秒即自动关闭
   const AUTO_CLOSE_NO_ACTION_GRACE_MS = 28000; // 若打开后一直无审批也无生成，28 秒后自动关闭
   const DECISION_TIMEOUT_MS = 4500; // Decision API 超时即回退默认正则
+  const S2_TIMEOUT_MS = 18000; // System Two 生成回复超时
   const DECISION_BACKOFF_MS = 60000; // Decision API 不可达时 60 秒熔断直走正则
+  const DECISION_AUTH_BACKOFF_MS = 300000; // 401/403 Key 无效时 5 分钟熔断（修改 Key 立即解除）
   const DECISION_MIN_CONTINUE_PROB = 0.75; // 达到该置信度才自动回复“继续”
+  const DECISION_MIN_S2_PROB = 0.72; // 达到该置信度才交由 S2 生成恰当回复
+  const DECISION_MAX_RISK_PROB = 0.35; // S1 风险概率达到或超过该阈值强制交人工
+  const DEFAULT_VLLM_BASE_URL = 'https://app.vllm-sr.ai';
+  const DEFAULT_S1_MODEL = 'vllm-sr/d3-flash';
+  const DEFAULT_S2_MODEL = 'vllm-sr/auto';
   // ================================================
 
   const DEFAULT_SETTINGS = {
     autoApprove: true,
     fallbackToChatOrOnce: true,
     autoContinue: true,
-    decisionEnabled: false, // 开启后调用 vLLM Decision System One 判断是否可无人值守继续；不可达自动回退正则
-    decisionApiUrl: '', // 填入 /v1/systemone 接口地址（仅保存在本机浏览器 localStorage）
-    decisionModel: 'vllm-sr/d3-flash',
-    decisionApiKey: '', // 免 Key 网关留空即可
+    decisionEnabled: false, // 开启后调用 vLLM S1+S2 双系统判断是否可继续或生成恰当回复；不可达自动回退正则
+    decisionApiUrl: DEFAULT_VLLM_BASE_URL, // 默认官方统一网关（支持填基址或完整 /v1/systemone 地址，仅存本机 localStorage）
+    decisionModel: DEFAULT_S1_MODEL,
+    decisionApiKey: '', // 免费 sk-vsr- Key（S1 与 S2 共用；自建免 Key 网关可留空）
+    s2AutoReplyEnabled: true, // S1 判定可低风险代答时，调用 S2 (vllm-sr/auto) 生成恰当短回复
+    s2SendMode: 'direct', // 'direct' = 低风险直接发出；'queue' = 填入排队栏暂停等你确认
+    decisionSmartGate: true, // 仅当末尾包含问句/确认信号/任务等待卡片时调用 S1，省普通闲聊额度
     queueEnabled: true,
     queueMergeByDefault: false, // false = 默认逐条独立发；true = 默认合并到上一条
     sidebarFlagWatch: true, // 监测侧边栏带小旗子/待审批图标的会话并后台自动打开
@@ -67,7 +77,18 @@
     try {
       const raw = localStorage.getItem(STORAGE_SETTINGS_KEY);
       if (raw) {
-        return { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
+        const parsed = JSON.parse(raw);
+        const merged = { ...DEFAULT_SETTINGS, ...parsed };
+        if (!merged.decisionApiUrl || !String(merged.decisionApiUrl).trim()) {
+          merged.decisionApiUrl = DEFAULT_VLLM_BASE_URL;
+        }
+        if (!merged.decisionModel || !String(merged.decisionModel).trim()) {
+          merged.decisionModel = DEFAULT_S1_MODEL;
+        }
+        if (merged.s2SendMode !== 'direct' && merged.s2SendMode !== 'queue') {
+          merged.s2SendMode = 'direct';
+        }
+        return merged;
       }
     } catch (_) {
       // 忽略隐私模式或存储异常
@@ -88,6 +109,8 @@
   // ==================== 审批选择器与文案规则 ====================
   const PRIMARY_CARD_SELECTOR =
     'remy-confirmation-card, remy-confirmation-card-v2, spark-waiting-for-user-banner';
+  const QUESTION_CARD_SELECTOR =
+    'remy-question-card, spark-question-card, [data-test-id*="question-card"], .question-card, [role="radiogroup"]';
   const DIALOG_SELECTOR = '[role="dialog"], [role="alertdialog"]';
 
   // 危险弹窗黑名单：对通用 dialog 生效，绝不自动点击
@@ -302,9 +325,28 @@
   }
 
   function getEditor() {
-    return document.querySelector(
-      'rich-textarea .ql-editor, [contenteditable="true"][role="textbox"], textarea[aria-label*="prompt" i]'
+    const editorSelectors =
+      'rich-textarea .ql-editor, [contenteditable="true"][role="textbox"], textarea[aria-label*="prompt" i]';
+    // 优先锁定底部主聊天输入区，避免任务模式弹窗或内嵌追问卡片抢占焦点
+    const composerRoots = document.querySelectorAll(
+      'input-area-v2, .input-area-container, fieldset.input-area'
     );
+    for (const root of composerRoots) {
+      if (root.closest('#gemini-aa-root') || root.closest(DIALOG_SELECTOR)) {
+        continue;
+      }
+      const found = root.querySelector(editorSelectors);
+      if (found && isElementVisible(found)) {
+        return found;
+      }
+    }
+    const all = document.querySelectorAll(editorSelectors);
+    for (const el of all) {
+      if (!el.closest('#gemini-aa-root') && !el.closest(DIALOG_SELECTOR) && isElementVisible(el)) {
+        return el;
+      }
+    }
+    return document.querySelector(editorSelectors);
   }
 
   function getEditorRawText(editor) {
@@ -405,6 +447,56 @@
     }
     if (document.querySelector('model-response[aria-busy="true"], .response-streaming')) {
       return true;
+    }
+    // 任务模式兼容：检查侧边栏当前会话的 remy-goal-status-badge 是否仍在转圈运行
+    if (isCurrentConversationTaskRunning()) {
+      return true;
+    }
+    // 任务模式兼容：检查主内容区是否存在正在运行的任务进度条/状态徽章
+    const mainArea = document.querySelector('chat-window, main, .conversation-container');
+    if (mainArea) {
+      const taskSpinners = mainArea.querySelectorAll(
+        'spark-task-progress [aria-busy="true"], remy-goal-status-badge gem-icon.in-progress, remy-goal-status-badge gem-icon.spinning, [data-test-id*="task-running"], [data-test-id*="in-progress"]'
+      );
+      for (const el of taskSpinners) {
+        if (!el.closest('#gemini-aa-root') && isElementVisible(el)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function isCurrentConversationTaskRunning() {
+    const currentConvId = extractConversationIdFromPath(location.pathname);
+    if (!currentConvId) {
+      return false;
+    }
+    const items = document.querySelectorAll(
+      'gem-nav-list-item[data-test-id="conversation"], [data-test-id="conversation"]'
+    );
+    for (const item of items) {
+      const info = extractConversationInfo(item);
+      if (!info || info.convId !== currentConvId) {
+        continue;
+      }
+      const remyBadge = item.querySelector('remy-goal-status-badge');
+      if (!remyBadge) {
+        return false;
+      }
+      const badgeIconWrap = remyBadge.querySelector('gem-icon');
+      const badgeMatIcon = remyBadge.querySelector('mat-icon');
+      const wrapCls = typeof badgeIconWrap?.className === 'string' ? badgeIconWrap.className : '';
+      const fonticon = (
+        badgeMatIcon?.getAttribute('fonticon') ||
+        badgeMatIcon?.getAttribute('data-mat-icon-name') ||
+        badgeMatIcon?.textContent ||
+        ''
+      ).trim();
+      return (
+        /\b(?:in-progress|spinning|loading)\b/i.test(wrapCls) ||
+        fonticon.toLowerCase() === 'progress_activity'
+      );
     }
     return false;
   }
@@ -627,11 +719,14 @@
     }
 
     const responses = [...document.querySelectorAll('model-response')];
-    if (responses.length === 0) {
-      return;
-    }
-    const lastResp = responses[responses.length - 1];
-    const card = lastResp.querySelector(PRIMARY_CARD_SELECTOR);
+    const lastResp = responses.length > 0 ? responses[responses.length - 1] : null;
+    // 任务模式中审批横幅/卡片可能挂在 model-response 外部，全局兜底查找
+    const globalCards = [...document.querySelectorAll(PRIMARY_CARD_SELECTOR)].filter(
+      (el) => !el.closest('#gemini-aa-root') && isElementVisible(el)
+    );
+    const card =
+      (lastResp && lastResp.querySelector(PRIMARY_CARD_SELECTOR)) ||
+      (globalCards.length > 0 ? globalCards[globalCards.length - 1] : null);
     if (!card) {
       return;
     }
@@ -923,23 +1018,83 @@
   }
 
   // ==================== 模块 3：自动回复“继续” ====================
+  function getRecentUserContext(maxChars = 600) {
+    const queries = [...document.querySelectorAll('user-query, .user-query-container')];
+    if (queries.length === 0) {
+      return '';
+    }
+    const recent = queries.slice(-2).map((q) => normalizeText(q)).filter(Boolean);
+    if (recent.length === 0) {
+      return '';
+    }
+    return recent.join('\n---\n').slice(-maxChars);
+  }
+
+  function getVisibleQuestionCardText() {
+    const mainArea = document.querySelector('chat-window, main, .conversation-container') || document.body;
+    if (!mainArea) {
+      return '';
+    }
+    const texts = [];
+    const qCards = mainArea.querySelectorAll(QUESTION_CARD_SELECTOR);
+    for (const card of qCards) {
+      if (card.closest('#gemini-aa-root') || !isElementVisible(card)) {
+        continue;
+      }
+      const txt = normalizeText(card);
+      if (txt && txt.length >= 6) {
+        texts.push(txt.slice(0, 600));
+      }
+    }
+    // 任务模式中的等待输入横幅（非允许/拒绝审批卡）
+    const banners = mainArea.querySelectorAll('spark-waiting-for-user-banner');
+    for (const banner of banners) {
+      if (banner.closest('#gemini-aa-root') || !isElementVisible(banner) || findTargetButton(banner)) {
+        continue;
+      }
+      const txt = normalizeText(banner);
+      if (txt && txt.length >= 4) {
+        texts.push(txt.slice(0, 400));
+      }
+    }
+    return texts.join('\n').trim();
+  }
+
   function getLastModelResponseInfo() {
     const responses = [...document.querySelectorAll('model-response')];
-    if (responses.length === 0) {
+    const questionCardText = getVisibleQuestionCardText();
+    if (responses.length === 0 && !questionCardText) {
       return null;
     }
-    const last = responses[responses.length - 1];
-    if (last.querySelector(PRIMARY_CARD_SELECTOR) && hasPendingConfirmationCard()) {
+    const last = responses.length > 0 ? responses[responses.length - 1] : null;
+    if (hasPendingConfirmationCard()) {
       return null;
     }
-    const contentEl = last.querySelector('message-content') || last;
-    const fullText = normalizeText(contentEl);
-    if (!fullText) {
+    const contentEl = last ? last.querySelector('message-content') || last : null;
+    const fullText = contentEl ? normalizeText(contentEl) : '';
+    if (!fullText && !questionCardText) {
       return null;
     }
-    const tail = fullText.slice(-800);
-    const key = `${responses.length}:${fullText.length}:${tail.slice(-80)}`;
-    return { key, tail };
+    const tail = fullText.slice(-1500);
+    const userContext = getRecentUserContext(600);
+    const parts = [];
+    if (userContext) {
+      parts.push(`[用户最近需求]\n${userContext}`);
+    }
+    if (tail) {
+      parts.push(`[AI 最后回复]\n${tail}`);
+    }
+    if (questionCardText) {
+      parts.push(`[任务模式追问/选项卡片]\n${questionCardText}`);
+    }
+    const combinedContext = parts.join('\n\n');
+    const key = `${responses.length}:${fullText.length}:${questionCardText.length}:${tail.slice(-80)}`;
+    return {
+      key,
+      tail,
+      combinedContext,
+      hasStructuredQuestionCard: Boolean(questionCardText),
+    };
   }
 
   function matchesContinueTail(tail) {
@@ -958,23 +1113,98 @@
     });
   }
 
-  function buildDecisionPayload(text, model) {
+  const INTERACTIVE_CUE_PATTERN =
+    /[？?]|(?:是否|要不要|需要我|请确认|请回复|请选择|倾向哪个|哪一种|方案\s*[A-Da-d1-4]|继续|下一步|proceed|continue|confirm|choose|which\s+option|would\s+you\s+like|let\s+me\s+know)/i;
+
+  function hasInteractiveCue(info) {
+    if (!info) {
+      return false;
+    }
+    if (info.hasStructuredQuestionCard) {
+      return true;
+    }
+    const recentTail = (info.tail || '').slice(-600);
+    return INTERACTIVE_CUE_PATTERN.test(recentTail) || matchesContinueTail(recentTail);
+  }
+
+  function resolveSystemOneUrl(rawUrl) {
+    const base = (rawUrl || DEFAULT_VLLM_BASE_URL).trim().replace(/\/+$/, '');
+    if (!base) {
+      return `${DEFAULT_VLLM_BASE_URL}/v1/systemone`;
+    }
+    if (/\/v1\/systemone$/i.test(base)) {
+      return base;
+    }
+    if (/\/v1\/chat\/completions$/i.test(base)) {
+      return base.replace(/\/v1\/chat\/completions$/i, '/v1/systemone');
+    }
+    if (/\/v1$/i.test(base)) {
+      return `${base}/systemone`;
+    }
+    return `${base}/v1/systemone`;
+  }
+
+  function resolveSystemTwoUrl(rawUrl) {
+    const base = (rawUrl || DEFAULT_VLLM_BASE_URL).trim().replace(/\/+$/, '');
+    if (!base) {
+      return `${DEFAULT_VLLM_BASE_URL}/v1/chat/completions`;
+    }
+    // 兼容旧版 decision.vllm-sr.ai 域名（该域名仅提供 S1，S2 统一在 app.vllm-sr.ai）
+    if (/^https?:\/\/decision\.vllm-sr\.ai(?:\/|$)/i.test(base)) {
+      return `${DEFAULT_VLLM_BASE_URL}/v1/chat/completions`;
+    }
+    if (/\/v1\/chat\/completions$/i.test(base)) {
+      return base;
+    }
+    if (/\/v1\/systemone$/i.test(base)) {
+      return base.replace(/\/v1\/systemone$/i, '/v1/chat/completions');
+    }
+    if (/\/v1$/i.test(base)) {
+      return `${base}/chat/completions`;
+    }
+    return `${base}/v1/chat/completions`;
+  }
+
+  function parseRetryAfterMs(headersStr) {
+    if (!headersStr) {
+      return 0;
+    }
+    const m = String(headersStr).match(/^retry-after:\s*([^\r\n]+)/im);
+    if (!m) {
+      return 0;
+    }
+    const val = m[1].trim();
+    const secs = Number(val);
+    if (Number.isFinite(secs) && secs > 0) {
+      return Math.min(300000, Math.max(30000, Math.round(secs * 1000)));
+    }
+    return 60000;
+  }
+
+  function buildDecisionPayload(contextText, model) {
     return {
-      model: (model || 'vllm-sr/d3-flash').trim(),
-      state: text.slice(-1200),
+      model: (model || DEFAULT_S1_MODEL).trim(),
+      state: String(contextText || '').slice(-2200),
       questions: {
         reply_action: {
           type: 'choice',
           instructions:
-            '判断模型最后这段回复是否可以直接由无人值守脚本自动回复“继续”推进，还是需要人工做实质选择/补充信息，或者任务已经完成无需回复。',
+            '根据用户最近需求与 AI 最后回复，判断无人值守脚本应该如何处理。',
           criteria: {
             auto_continue:
               '模型只是在阶段性汇报后询问是否继续下一步、确认按原计划推进，没有要求用户做多选决策或补充新信息，直接回复继续即可',
+            auto_reply_s2:
+              '模型提出了低风险的轻量细节确认、默认参数确认，或给出了明确推荐方案询问是否采用，可由助手结合用户需求生成一句简洁恰当的回复直接推进',
             need_human:
-              '模型给出了多个实质性方案让用户二选一/多选一、询问业务偏好/参数/路径/凭据、或遇到报错需要人工拍板',
+              '模型给出了无明显默认项的多选决策、索要个人私密信息/账号/凭据/路径、涉及删除/外发/付费等高风险操作，或遇到报错需要人工拍板',
             done_no_reply:
               '任务已经完整结束或只是普通回答/总结，不需要回复继续',
           },
+        },
+        is_high_risk: {
+          type: 'noul',
+          instructions:
+            '如果自动继续或自动回复可能触发不可逆或高风险操作（删除文件/数据、发送外部邮件或消息、付款下单、修改账号权限、提交密码/凭据），返回 yes；否则返回 no。',
         },
       },
     };
@@ -991,18 +1221,29 @@
         : typeof ans.confidence === 'number'
           ? ans.confidence
           : 0;
-    return { choice: ans.choice, prob };
+    const riskAns = data?.answers?.is_high_risk;
+    let riskProb = 0;
+    if (riskAns) {
+      if (typeof riskAns.probability === 'number') {
+        riskProb = riskAns.probability;
+      } else if (typeof riskAns.probabilities?.yes === 'number') {
+        riskProb = riskAns.probabilities.yes;
+      } else if (riskAns.answer === 'yes' || riskAns.value === true) {
+        riskProb = 1;
+      }
+    }
+    return { choice: ans.choice, prob, riskProb };
   }
 
-  function queryDecisionModel(text) {
+  function queryDecisionModel(contextText) {
     return new Promise((resolve) => {
-      const url = (settings.decisionApiUrl || '').trim();
+      const url = resolveSystemOneUrl(settings.decisionApiUrl);
       if (!settings.decisionEnabled || !url || Date.now() < decisionBackoffUntil) {
-        resolve(null);
+        resolve({ ok: false, kind: 'disabled' });
         return;
       }
       if (typeof GM_xmlhttpRequest !== 'function') {
-        resolve(null);
+        resolve({ ok: false, kind: 'unsupported' });
         return;
       }
 
@@ -1018,34 +1259,154 @@
           url,
           headers,
           timeout: DECISION_TIMEOUT_MS,
-          data: JSON.stringify(buildDecisionPayload(text, settings.decisionModel)),
+          data: JSON.stringify(buildDecisionPayload(contextText, settings.decisionModel)),
           onload: (res) => {
             if (res.status >= 200 && res.status < 300) {
               try {
                 const parsed = parseDecisionResponse(JSON.parse(res.responseText));
                 if (parsed) {
-                  resolve(parsed);
+                  resolve({ ok: true, ...parsed });
                   return;
                 }
               } catch (_) {}
+              resolve({ ok: false, kind: 'parse', status: res.status });
+              return;
+            }
+            if (res.status === 401 || res.status === 403) {
+              decisionBackoffUntil = Date.now() + DECISION_AUTH_BACKOFF_MS;
+              resolve({ ok: false, kind: 'auth', status: res.status });
+              return;
+            }
+            if (res.status === 429) {
+              const waitMs = parseRetryAfterMs(res.responseHeaders) || DECISION_BACKOFF_MS;
+              decisionBackoffUntil = Date.now() + waitMs;
+              resolve({ ok: false, kind: 'ratelimit', status: 429, retryAfterMs: waitMs });
+              return;
             }
             decisionBackoffUntil = Date.now() + DECISION_BACKOFF_MS;
-            resolve(null);
+            resolve({ ok: false, kind: 'http', status: res.status });
           },
           onerror: () => {
             decisionBackoffUntil = Date.now() + DECISION_BACKOFF_MS;
-            resolve(null);
+            resolve({ ok: false, kind: 'network' });
           },
           ontimeout: () => {
             decisionBackoffUntil = Date.now() + DECISION_BACKOFF_MS;
-            resolve(null);
+            resolve({ ok: false, kind: 'timeout' });
           },
         });
       } catch (_) {
         decisionBackoffUntil = Date.now() + DECISION_BACKOFF_MS;
-        resolve(null);
+        resolve({ ok: false, kind: 'network' });
       }
     });
+  }
+
+  function cleanS2ReplyText(raw) {
+    if (!raw || typeof raw !== 'string') {
+      return '';
+    }
+    let text = raw
+      .replace(/<think>[\s\S]*?<\/think>/gi, '')
+      .trim();
+    // 去掉包裹整句的中英文引号
+    text = text.replace(/^[“"「『]+|[”"」』]+$/g, '').trim();
+    if (!text || /\bNEED_HUMAN\b/i.test(text)) {
+      return '';
+    }
+    return text.slice(0, 240);
+  }
+
+  function querySystemTwoReply(contextText) {
+    return new Promise((resolve) => {
+      const url = resolveSystemTwoUrl(settings.decisionApiUrl);
+      if (!settings.decisionEnabled || !settings.s2AutoReplyEnabled || !url) {
+        resolve({ ok: false, kind: 'disabled' });
+        return;
+      }
+      if (typeof GM_xmlhttpRequest !== 'function') {
+        resolve({ ok: false, kind: 'unsupported' });
+        return;
+      }
+
+      const headers = { 'Content-Type': 'application/json' };
+      const key = (settings.decisionApiKey || '').trim();
+      if (key) {
+        headers.Authorization = `Bearer ${key}`;
+      }
+
+      const payload = {
+        model: DEFAULT_S2_MODEL,
+        messages: [
+          {
+            role: 'system',
+            content:
+              '你是用户的无人值守代理回复助手。请根据用户最近需求与 AI 助手最后一段提问，写一句简短、自然、能直接推进任务的回复（如采纳推荐方案、确认默认设置、明确继续推进）。严格遵守：1) 仅输出要发送的正文，不要加引号、解释或客套；2) 控制在 1-2 句话（不超过 80 字），与对话语言一致；3) 如果需要用户本人隐私信息、外部账号操作或高风险拍板，只输出 NEED_HUMAN。',
+          },
+          {
+            role: 'user',
+            content: String(contextText || '').slice(-2400),
+          },
+        ],
+        max_tokens: 160,
+        temperature: 0.2,
+        stream: false,
+      };
+
+      try {
+        GM_xmlhttpRequest({
+          method: 'POST',
+          url,
+          headers,
+          timeout: S2_TIMEOUT_MS,
+          data: JSON.stringify(payload),
+          onload: (res) => {
+            if (res.status >= 200 && res.status < 300) {
+              try {
+                const parsed = JSON.parse(res.responseText);
+                const rawContent = parsed?.choices?.[0]?.message?.content || '';
+                const reply = cleanS2ReplyText(rawContent);
+                const servedModel = parsed?.model || DEFAULT_S2_MODEL;
+                if (reply) {
+                  resolve({ ok: true, reply, servedModel });
+                } else {
+                  resolve({ ok: false, kind: 'need_human', servedModel });
+                }
+                return;
+              } catch (_) {
+                resolve({ ok: false, kind: 'parse', status: res.status });
+                return;
+              }
+            }
+            if (res.status === 401 || res.status === 403) {
+              decisionBackoffUntil = Date.now() + DECISION_AUTH_BACKOFF_MS;
+              resolve({ ok: false, kind: 'auth', status: res.status });
+              return;
+            }
+            if (res.status === 429) {
+              const waitMs = parseRetryAfterMs(res.responseHeaders) || DECISION_BACKOFF_MS;
+              decisionBackoffUntil = Date.now() + waitMs;
+              resolve({ ok: false, kind: 'ratelimit', status: 429 });
+              return;
+            }
+            resolve({ ok: false, kind: 'http', status: res.status });
+          },
+          onerror: () => resolve({ ok: false, kind: 'network' }),
+          ontimeout: () => resolve({ ok: false, kind: 'timeout' }),
+        });
+      } catch (_) {
+        resolve({ ok: false, kind: 'network' });
+      }
+    });
+  }
+
+  function formatDecisionErrorStatus(res) {
+    if (!res) return '⚠️ 不可达→回退正则';
+    if (res.kind === 'auth') return `❌ Key无效(${res.status})→回退正则`;
+    if (res.kind === 'ratelimit') return '⏳ 限流(429)→回退正则';
+    if (res.kind === 'timeout') return '⚠️ 超时→回退正则';
+    if (res.kind === 'http') return `⚠️ HTTP ${res.status}→回退正则`;
+    return '⚠️ 不可达→回退正则';
   }
 
   function checkAutoContinue() {
@@ -1086,12 +1447,21 @@
 
     const canUseDecision =
       settings.decisionEnabled &&
-      Boolean((settings.decisionApiUrl || '').trim()) &&
+      Boolean(resolveSystemOneUrl(settings.decisionApiUrl)) &&
       Date.now() >= decisionBackoffUntil &&
       typeof GM_xmlhttpRequest === 'function';
 
-    // 未启用 Decision 或处于熔断期时，直接走原有正则预检
-    if (!canUseDecision && !matchesContinueTail(info.tail)) {
+    // 未启用 Decision 或处于熔断期时：若出现任务模式结构化多选卡片，不盲目用正则回复“继续”
+    if (!canUseDecision) {
+      if (info.hasStructuredQuestionCard) {
+        return;
+      }
+      if (!matchesContinueTail(info.tail)) {
+        return;
+      }
+    } else if (settings.decisionSmartGate && !hasInteractiveCue(info)) {
+      // 智能省额度门控：普通非交互回答直接跳过 S1 调用
+      lastHandledResponseKey = info.key;
       return;
     }
 
@@ -1104,16 +1474,17 @@
     }
     pendingContinueCandidateKey = info.key;
 
-    const doSendContinue = (sourceTag) => {
-      fillAndSubmitPrompt(CONTINUE_TEXT, (ok) => {
+    const doSendReply = (replyText, sourceTag) => {
+      fillAndSubmitPrompt(replyText, (ok) => {
         if (ok) {
           lastHandledResponseKey = info.key;
           needsHumanChoice = false;
           consecutiveContinues += 1;
-          lastDecisionStatus = `${sourceTag}→已自动继续`;
+          const preview = replyText.length > 14 ? `${replyText.slice(0, 14)}…` : replyText;
+          lastDecisionStatus = `${sourceTag}→「${preview}」`;
           markInjected();
           console.info(
-            `[Gemini Auto Allow] ${sourceTag}判定可继续，已自动回复「${CONTINUE_TEXT}」（${consecutiveContinues}/${MAX_CONSECUTIVE_CONTINUES}）`
+            `[Gemini Auto Allow] ${sourceTag}已自动回复「${replyText}」（${consecutiveContinues}/${MAX_CONSECUTIVE_CONTINUES}）`
           );
         }
       });
@@ -1137,7 +1508,7 @@
 
       if (canUseDecision) {
         decisionInFlightKey = info.key;
-        const verdict = await queryDecisionModel(latest.tail);
+        const verdict = await queryDecisionModel(latest.combinedContext);
         decisionInFlightKey = '';
 
         // 异步返回后再次校验状态
@@ -1155,39 +1526,106 @@
           return;
         }
 
-        if (verdict) {
+        if (verdict && verdict.ok) {
           const pct = Math.round(verdict.prob * 100);
-          if (verdict.choice === 'auto_continue' && verdict.prob >= DECISION_MIN_CONTINUE_PROB) {
-            doSendContinue(`Decision(${pct}%)`);
+          const riskPct = Math.round((verdict.riskProb || 0) * 100);
+          const isHighRisk = (verdict.riskProb || 0) >= DECISION_MAX_RISK_PROB;
+
+          if (isHighRisk && (verdict.choice === 'auto_continue' || verdict.choice === 'auto_reply_s2')) {
+            lastHandledResponseKey = info.key;
+            needsHumanChoice = true;
+            lastDecisionStatus = `S1风险拦截(${riskPct}%)→待人工`;
+            console.info(
+              `[Gemini Auto Allow] S1 检测到高风险操作（风险 ${riskPct}%），已拦截自动回复并保留标签页`
+            );
+            markInjected();
             return;
           }
-          lastHandledResponseKey = info.key;
-          if (verdict.choice === 'need_human') {
+
+          if (verdict.choice === 'auto_continue' && verdict.prob >= DECISION_MIN_CONTINUE_PROB) {
+            doSendReply(CONTINUE_TEXT, `S1(${pct}%)`);
+            return;
+          }
+
+          if (
+            verdict.choice === 'auto_reply_s2' &&
+            settings.s2AutoReplyEnabled &&
+            verdict.prob >= DECISION_MIN_S2_PROB
+          ) {
+            decisionInFlightKey = info.key;
+            lastDecisionStatus = `S1(${pct}%)→S2生成中…`;
+            markInjected();
+            const s2Res = await querySystemTwoReply(afterLatest.combinedContext);
+            decisionInFlightKey = '';
+
+            if (
+              !settings.autoContinue ||
+              queue.length > 0 ||
+              isScriptSubmitting ||
+              isGenerating() ||
+              hasPendingConfirmationCard()
+            ) {
+              return;
+            }
+            const afterS2Latest = getLastModelResponseInfo();
+            if (!afterS2Latest || afterS2Latest.key !== info.key || afterS2Latest.key === lastHandledResponseKey) {
+              return;
+            }
+
+            if (s2Res && s2Res.ok && s2Res.reply) {
+              if (settings.s2SendMode === 'queue') {
+                lastHandledResponseKey = info.key;
+                needsHumanChoice = true;
+                queuePaused = true;
+                enqueuePrompt(s2Res.reply, false);
+                lastDecisionStatus = `S2草稿已入队待确认`;
+                console.info(
+                  `[Gemini Auto Allow] S2 已生成建议回复并暂停入队，等待人工确认：「${s2Res.reply}」`
+                );
+                markInjected();
+              } else {
+                doSendReply(s2Res.reply, `S2`);
+              }
+              return;
+            }
+
+            lastHandledResponseKey = info.key;
             needsHumanChoice = true;
-            lastDecisionStatus = `Decision:需人工选择(${pct}%)`;
+            lastDecisionStatus =
+              s2Res && s2Res.kind === 'need_human'
+                ? 'S2建议人工拍板'
+                : `S2失败(${s2Res?.kind || 'err'})→待人工`;
+            markInjected();
+            return;
+          }
+
+          lastHandledResponseKey = info.key;
+          if (verdict.choice === 'need_human' || verdict.choice === 'auto_reply_s2') {
+            needsHumanChoice = true;
+            lastDecisionStatus = `S1:需人工选择(${pct}%)`;
             console.info(
-              `[Gemini Auto Allow] Decision 判定需人工选择（${pct}%），已暂停自动继续并保留标签页`
+              `[Gemini Auto Allow] S1 判定需人工选择（${pct}%），已暂停自动继续并保留标签页`
             );
           } else {
             needsHumanChoice = false;
-            lastDecisionStatus = `Decision:已结束无需续(${pct}%)`;
+            lastDecisionStatus = `S1:已结束无需续(${pct}%)`;
           }
           markInjected();
           return;
         }
 
         // Decision API 不通/超时 -> 自动静默回退默认正则模式
-        lastDecisionStatus = 'Decision离线→回退正则';
-        console.warn('[Gemini Auto Allow] Decision API 不可达，已自动回退正则模式');
-        if (!matchesContinueTail(afterLatest.tail)) {
-          lastHandledResponseKey = info.key;
+        lastDecisionStatus = formatDecisionErrorStatus(verdict);
+        console.warn(`[Gemini Auto Allow] Decision API 异常 (${verdict?.kind || 'unknown'})，已自动回退正则模式`);
+        markInjected();
+        if (afterLatest.hasStructuredQuestionCard || !matchesContinueTail(afterLatest.tail)) {
           return;
         }
-        doSendContinue('正则回退');
+        doSendReply(CONTINUE_TEXT, '正则回退');
         return;
       }
 
-      doSendContinue('正则模式');
+      doSendReply(CONTINUE_TEXT, '正则模式');
     };
 
     if (document.hidden) {
@@ -1607,7 +2045,7 @@
       Boolean(decisionInFlightKey) ||
       needsHumanChoice;
 
-    if (clickCount > 0 || isGenerating() || hasPendingConfirmationCard()) {
+    if (clickCount > 0 || consecutiveContinues > 0 || isGenerating() || hasPendingConfirmationCard() || isScriptSubmitting) {
       sawActivityInAutoTab = true;
     }
 
@@ -2634,7 +3072,7 @@
         key: 'autoContinue',
       },
       {
-        label: 'Decision 模型智能判断（离线回退正则）',
+        label: 'vLLM S1+S2 智能判断与回复（离线回退正则）',
         key: 'decisionEnabled',
       },
       {
@@ -2681,6 +3119,21 @@
       box.style.cssText =
         'margin:6px 0 8px;padding:8px;border-radius:8px;background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.1);display:flex;flex-direction:column;gap:6px;';
 
+      const keyHeader = document.createElement('div');
+      keyHeader.style.cssText =
+        'display:flex;align-items:center;justify-content:space-between;font-size:11px;color:#bdc1c6;';
+      const keyTitle = document.createElement('span');
+      keyTitle.textContent = '单 Key 驱动 S1 判断 + S2 恰当回复';
+      const getKeyLink = document.createElement('a');
+      getKeyLink.href = DEFAULT_VLLM_BASE_URL;
+      getKeyLink.target = '_blank';
+      getKeyLink.rel = 'noopener noreferrer';
+      getKeyLink.textContent = '免费领 Key ↗';
+      getKeyLink.style.cssText = 'color:#8ab4f8;text-decoration:none;font-size:11px;';
+      keyHeader.append(keyTitle, getKeyLink);
+      box.appendChild(keyHeader);
+
+      let inputSaveTimer = null;
       const mkInput = (placeholder, value, onSave, isSecret) => {
         const inp = document.createElement('input');
         inp.type = isSecret ? 'password' : 'text';
@@ -2688,10 +3141,19 @@
         inp.value = value || '';
         inp.style.cssText =
           'width:100%;box-sizing:border-box;padding:4px 7px;border-radius:6px;border:1px solid rgba(255,255,255,0.16);background:rgba(16,17,22,0.9);color:#e8eaed;font-size:11px;';
-        inp.addEventListener('change', () => {
+        const commit = () => {
           onSave(inp.value.trim());
           decisionBackoffUntil = 0;
+          lastHandledResponseKey = '';
           saveSettings();
+        };
+        inp.addEventListener('input', () => {
+          if (inputSaveTimer) clearTimeout(inputSaveTimer);
+          inputSaveTimer = window.setTimeout(commit, 220);
+        });
+        inp.addEventListener('change', () => {
+          if (inputSaveTimer) clearTimeout(inputSaveTimer);
+          commit();
         });
         inp.addEventListener('keydown', (e) => e.stopPropagation());
         return inp;
@@ -2699,32 +3161,77 @@
 
       box.appendChild(
         mkInput(
-          'Decision API 地址（.../v1/systemone）',
-          settings.decisionApiUrl,
-          (v) => {
-            settings.decisionApiUrl = v;
-          },
-          false
-        )
-      );
-      box.appendChild(
-        mkInput(
-          '模型（默认 vllm-sr/d3-flash）',
-          settings.decisionModel,
-          (v) => {
-            settings.decisionModel = v || 'vllm-sr/d3-flash';
-          },
-          false
-        )
-      );
-      box.appendChild(
-        mkInput(
-          'API Key（免 Key 网关留空即可）',
+          '粘贴 sk-vsr-...（免费 Key，仅存本机）',
           settings.decisionApiKey,
           (v) => {
             settings.decisionApiKey = v;
           },
           true
+        )
+      );
+
+      // S2 恰当回复开关与发送方式
+      const s2Row = document.createElement('div');
+      s2Row.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11px;';
+      const s2ToggleBtn = document.createElement('button');
+      s2ToggleBtn.type = 'button';
+      s2ToggleBtn.className = `gaa-switch ${settings.s2AutoReplyEnabled ? 'on' : ''}`;
+      s2ToggleBtn.textContent = settings.s2AutoReplyEnabled ? 'S2 恰当回复: 开' : 'S2 恰当回复: 关';
+      s2ToggleBtn.addEventListener('click', () => {
+        settings.s2AutoReplyEnabled = !settings.s2AutoReplyEnabled;
+        saveSettings();
+        renderPopover();
+      });
+      const s2ModeBtn = document.createElement('button');
+      s2ModeBtn.type = 'button';
+      s2ModeBtn.className = `gaa-icon-btn ${settings.s2SendMode === 'direct' ? 'merged-on' : ''}`;
+      s2ModeBtn.title = '切换 S2 生成回复的处理方式：低风险直接自动发出 / 先填入排队栏暂停等你确认';
+      s2ModeBtn.textContent = settings.s2SendMode === 'direct' ? '模式: 直接发' : '模式: 入队待审';
+      s2ModeBtn.addEventListener('click', () => {
+        settings.s2SendMode = settings.s2SendMode === 'direct' ? 'queue' : 'direct';
+        saveSettings();
+        renderPopover();
+      });
+      s2Row.append(s2ToggleBtn, s2ModeBtn);
+      box.appendChild(s2Row);
+
+      // 省额度智能门控开关
+      const gateRow = document.createElement('div');
+      gateRow.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11px;';
+      const gateLbl = document.createElement('span');
+      gateLbl.style.color = '#bdc1c6';
+      gateLbl.textContent = '仅含问句/待续信号时调 S1';
+      const gateBtn = document.createElement('button');
+      gateBtn.type = 'button';
+      gateBtn.className = `gaa-switch ${settings.decisionSmartGate ? 'on' : ''}`;
+      gateBtn.textContent = settings.decisionSmartGate ? '已开启' : '已关闭';
+      gateBtn.addEventListener('click', () => {
+        settings.decisionSmartGate = !settings.decisionSmartGate;
+        saveSettings();
+        renderPopover();
+      });
+      gateRow.append(gateLbl, gateBtn);
+      box.appendChild(gateRow);
+
+      // 高级选项（默认已填官方网关与 d3-flash，普通用户无需修改）
+      box.appendChild(
+        mkInput(
+          `网关地址（默认 ${DEFAULT_VLLM_BASE_URL}）`,
+          settings.decisionApiUrl,
+          (v) => {
+            settings.decisionApiUrl = v || DEFAULT_VLLM_BASE_URL;
+          },
+          false
+        )
+      );
+      box.appendChild(
+        mkInput(
+          `S1 模型（默认 ${DEFAULT_S1_MODEL}）`,
+          settings.decisionModel,
+          (v) => {
+            settings.decisionModel = v || DEFAULT_S1_MODEL;
+          },
+          false
         )
       );
 
@@ -2734,22 +3241,37 @@
       statusSpan.style.cssText = 'font-size:10px;color:#9aa0a6;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
       statusSpan.textContent =
         lastDecisionStatus ||
-        (settings.decisionApiUrl ? '已配置（离线自动回退正则）' : '未填地址（当前走正则）');
+        (settings.decisionApiKey ? '已填 Key（S1+S2 就绪）' : '未填 Key（可免费领取或走正则）');
 
       const testBtn = document.createElement('button');
       testBtn.type = 'button';
       testBtn.className = 'gaa-icon-btn';
-      testBtn.textContent = '测试连通';
+      testBtn.textContent = '测试 S1+S2';
       testBtn.addEventListener('click', async () => {
         decisionBackoffUntil = 0;
-        statusSpan.textContent = '测试中...';
-        const res = await queryDecisionModel(
-          '第一步已完成，接下来将执行第二步，请回复继续。'
+        statusSpan.textContent = '测试 S1 中...';
+        const s1Res = await queryDecisionModel(
+          '[用户最近需求]\n帮我整理一份会议纪要。\n\n[AI 最后回复]\n第一步大纲已完成，是否继续生成正文？'
         );
-        if (res) {
-          lastDecisionStatus = `✅ ${res.choice}(${Math.round(res.prob * 100)}%)`;
+        if (!s1Res || !s1Res.ok) {
+          lastDecisionStatus = formatDecisionErrorStatus(s1Res);
+          statusSpan.textContent = lastDecisionStatus;
+          return;
+        }
+        const s1Tag = `S1:${s1Res.choice}(${Math.round(s1Res.prob * 100)}%)`;
+        if (!settings.s2AutoReplyEnabled) {
+          lastDecisionStatus = `✅ ${s1Tag}`;
+          statusSpan.textContent = lastDecisionStatus;
+          return;
+        }
+        statusSpan.textContent = `${s1Tag} | 测 S2...`;
+        const s2Res = await querySystemTwoReply(
+          '[用户最近需求]\n帮我整理一份会议纪要。\n\n[AI 最后回复]\n我建议按「结论优先 + 待办清单」的默认模板输出，可以吗？'
+        );
+        if (s2Res && s2Res.ok) {
+          lastDecisionStatus = `✅ ${s1Tag} | S2通`;
         } else {
-          lastDecisionStatus = '⚠️ 不可达(自动回退正则)';
+          lastDecisionStatus = `✅ ${s1Tag} | S2:${s2Res?.kind || '异常'}`;
         }
         statusSpan.textContent = lastDecisionStatus;
       });

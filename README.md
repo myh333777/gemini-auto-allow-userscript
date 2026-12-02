@@ -5,39 +5,46 @@
 </p>
 
 <p align="center">
-  <a href="https://raw.githubusercontent.com/myh333777/gemini-auto-allow-userscript/main/gemini-mcp-auto-allow.user.js"><img src="https://img.shields.io/badge/%E4%B8%80%E9%94%AE%E5%AE%89%E8%A3%85_Userscript-v3.4.0-2B5B84?style=for-the-badge&amp;logo=tampermonkey&amp;logoColor=white" alt="一键安装 Userscript v3.4.0"></a>
+  <a href="https://raw.githubusercontent.com/myh333777/gemini-auto-allow-userscript/main/gemini-mcp-auto-allow.user.js"><img src="https://img.shields.io/badge/%E4%B8%80%E9%94%AE%E5%AE%89%E8%A3%85_Userscript-v3.5.0-2B5B84?style=for-the-badge&amp;logo=tampermonkey&amp;logoColor=white" alt="一键安装 Userscript v3.5.0"></a>
 </p>
 
 <p align="center">
-  <a href="https://raw.githubusercontent.com/myh333777/gemini-auto-allow-userscript/main/gemini-mcp-auto-allow.user.js"><img src="https://img.shields.io/badge/Version-v3.4.0-3776AB?style=flat-square" alt="Version v3.4.0"></a>
+  <a href="https://raw.githubusercontent.com/myh333777/gemini-auto-allow-userscript/main/gemini-mcp-auto-allow.user.js"><img src="https://img.shields.io/badge/Version-v3.5.0-3776AB?style=flat-square" alt="Version v3.5.0"></a>
   <img src="https://img.shields.io/badge/Target-gemini.google.com-4B5563?style=flat-square" alt="Target gemini.google.com">
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-22C55E?style=flat-square" alt="License: MIT"></a>
 </p>
 
-## 核心功能（v3.4.0）
+## 核心功能（v3.5.0）
 
 1. **全覆盖自动审批**
    - 同时监听 `remy-confirmation-card`、`remy-confirmation-card-v2`、`spark-waiting-for-user-banner` 以及 `[role="dialog"]` / `[role="alertdialog"]`（内置删除对话/清空记录类危险弹窗黑名单防误点）。
    - 放宽按钮前缀匹配，兼容带工具名/角标的按钮（如「始终允许 @mac3」「Always allow for ...」「允许一次 (shell)」），并优先排除「不允许 / Don't allow」。
-   - 自动补发滞留在输入框里的审批文本，防止后台失焦态下点击后卡住不提交。
-2. **远程任务侧边栏「小旗子」全自动闭环 & 紧凑窄窗主题**
+   - 自动补发滞留在输入框里的审批文本（兼容任务模式外部横幅与普通聊天模式），防止后台失焦态下点击后卡住不提交。
+2. **vLLM S1 + S2 双系统智能判断与恰当回复（单 Key 开箱即用）**
+   - 默认预填官方统一网关 [app.vllm-sr.ai](https://app.vllm-sr.ai)，在右下角控制台粘贴一次免费 `sk-vsr-` Key（仅保存在本机 `localStorage`）即可同时驱动 **System One（`vllm-sr/d3-flash`）** 与 **System Two（`vllm-sr/auto`）**。
+   - **S1 四分类 + 风险闸门**：单次请求同时判断 `auto_continue`（直接发「继续」）、`auto_reply_s2`（交给 S2 生成恰当短回复）、`need_human`（标 `[🙋待选择]` 并保留标签页）、`done_no_reply`（无需回复）以及 `is_high_risk` 高风险拦截（涉及删除/外发/付费/凭据强制交人工）。
+   - **S2 两种模式**：支持「**低风险直接发**」或「**入队待审**」（自动填入排队栏并暂停，等你扫一眼再发）；默认开启「仅含问句/待续信号时调 S1」省额度门控，接口不可达或限流时自动回退正则。
+3. **任务模式与一般聊天模式深度兼容**
+   - 运行态检测同步读取侧边栏当前会话的 `remy-goal-status-badge` 转圈状态与任务进度条，防止任务后台执行中被误判为空闲而提前关标签或抢发队列。
+   - 优先锁定底部主聊天输入区（`input-area-v2` / `.input-area-container`），避免任务模式弹窗或追问卡片抢占输入焦点；自动将结构化多选提问卡片纳入 S1/S2 上下文。
+4. **远程任务侧边栏「小旗子」全自动闭环 & 紧凑窄窗主题**
    - 直接盯住 `<remy-goal-status-badge>` 中的 `needs-input` / `flag` 图标，后台静默通过 `GM_openInTab` 打开处理（自动排除转圈 `in-progress` 和未读圆点 `unread`）。
    - **完工自动关闭临时标签**：由监控自动打开的标签页（`#gaa_auto=1`）在任务彻底跑完、无新审批且在后台持续空闲 15 秒后，通过子标签 `window.close()` + 父标签 `GM_openInTab` 句柄双保险自动关闭，不再堆积一堆旧标签。
    - **状态跳变锁防缓存残留**：即使主监控页侧边栏短暂缓存未刷新导致旧小旗子没立刻消失，脚本会锁住该会话直到小旗子真正消失后再重新出现时才再次触发，绝不反复重开，也不影响监控其他会话。
    - **紧凑窄窗主题 & 可自由拖动浮窗**：在 `≥ 640px` 窄窗下保持 216px 紧凑侧边栏并排不收缩；状态浮窗与排队栏均支持自由拖动并记忆位置（含一键复位）。
-3. **输入消息排队（Prompt Queue）**
+5. **输入消息排队（Prompt Queue）**
    - Gemini 回复生成中、等待审批或已有排队项时，在输入框直接打字按 **Enter**（或点击发送），内容会立刻收进**输入框正上方的排队浮层**，不再被吞掉或干等；空闲时按 `Alt + Enter` 也可强制先入队。
    - **合并 / 逐条自由混排**：
      - 顶部可一键切换默认行为：`✂️ 逐条发` 或 `🔗 合并上条`；
      - 队列中除第 1 条外，每一条都可单独点 `🔗 合并` / `✂️ 独立` 实时切换。相邻的 `🔗 合并` 条目会归入同一轮拼成一条发送，`✂️ 独立` 条目则等 Gemini 回复完上一轮再发。
    - 支持 **⏸ 暂停派发 / ▶ 继续派发**、**⚡ 立即发下轮**、**上移排序**、**双击/点击编辑**、**删除**，并按当前会话路径隔离持久化到 `sessionStorage`。
    - 派发时使用 Quill 兼容注入 + 发送校验重试，确保内容真正发出后再出队；有排队消息时优先发队列，不会被自动“继续”插队。
-3. **SPA 切会话状态重置 + 独立开关**
+6. **SPA 切会话状态重置 + 独立开关**
    - 监听 `history.pushState` / `replaceState` / `popstate`，切换对话时自动重置连续“继续”计数并加载目标会话的排队列表。
-   - 右下角控制台可独立开关「自动审批」「回退允许」「消息排队」「默认合并」「自动继续」「标签页标题状态」，所有设置持久化到 `localStorage`。
-4. **多标签状态总览**
+   - 右下角控制台可独立开关「自动审批」「回退允许」「消息排队」「默认合并」「自动继续」「vLLM S1+S2」「标签页标题状态」，所有设置持久化到 `localStorage`。
+7. **多标签状态总览**
    - 通过 `BroadcastChannel` 跨标签同步同源 Gemini 标签页状态，点击右下角胶囊可一眼看到所有标签处于「运行中 / 卡审批 / 排队中 / 空闲 / 可能已冻结」。
-   - 标签页标题自动附加状态前缀（`[⏳审批]`、`[📋排队N]`、`[⚡运行]`），不用切标签也能发现异常。
+   - 标签页标题自动附加状态前缀（`[⏳审批]`、`[🙋待选择]`、`[📋排队N]`、`[⚡运行]`），不用切标签也能发现异常。
 
 ## 后台多标签防冻结建议
 
