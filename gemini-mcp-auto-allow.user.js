@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Gemini MCP & Task Auto Always Allow (+ Prompt Queue & Multi-Tab)
 // @namespace    https://github.com/myh333777/gemini-auto-allow-userscript
-// @version      3.8.0
-// @description  自动放行 Gemini 工具/任务权限审批卡片；修复侧边栏会话标题含“发送”劫持排队发送按钮；空输入框点击自动弹出提示词菜单（不抢焦点、输入即收起、零干扰中文输入法）；侧边栏标签页【⚡运行 / ✅完成 / ⏳审批 / 🙋待选 / 📋排队】状态清晰区分；右侧贴边极简双钮；内置 vLLM S1+S2 试用 Key 与一键替换；新对话默认切「任务」模式。
+// @version      3.9.0
+// @description  自动放行 Gemini 工具/任务权限审批卡片；S1 决策判断后统一交由 S2（vllm-sr/auto）生成贴合上下文的精准回复（告别盲发「继续」）；新增 1.2s 生成态防闪烁滞回与 120ms 扫描节流；修复侧边栏劫持发送按钮；空输入框点击弹出提示词菜单；侧边栏【⚡运行 / ✅完成 / ⏳审批 / 🙋待选 / 📋排队】状态；右侧贴边极简双钮；新对话默认切「任务」模式。
 // @author       myh333777
 // @match        https://gemini.google.com/*
 // @homepageURL  https://github.com/myh333777/gemini-auto-allow-userscript
@@ -19,7 +19,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '3.8.0';
+  const SCRIPT_VERSION = '3.9.0';
   const STORAGE_SETTINGS_KEY = 'gemini_aa_settings_v3';
   const STORAGE_QUEUE_PREFIX = 'gemini_aa_queue_v3:';
   const STORAGE_OPENED_FLAGS_KEY = 'gemini_aa_opened_flags_v3';
@@ -55,6 +55,8 @@
   const DEFAULT_S1_MODEL = 'vllm-sr/d3-flash';
   const DEFAULT_S2_MODEL = 'vllm-sr/auto';
   const DEFAULT_TRIAL_VLLM_KEY = 'sk-vsr-st6mspw5AtlK7h6RZkPB4qBPAmf3VUY3fOahOgTPSqI';
+  const GENERATING_HYSTERESIS_MS = 1200; // 工具调用间隙停止按钮短暂消失时不立刻翻空闲，消除界面/标题闪烁
+  const SCAN_THROTTLE_MS = 120; // DOM 变动扫描节流，避免高频重绘抖动
   // ================================================
 
   const DEFAULT_SETTINGS = {
@@ -68,6 +70,7 @@
     vllmTrialMigrated: true,
     s2AutoReplyEnabled: true, // S1 判定可低风险代答时，调用 S2 (vllm-sr/auto) 生成恰当短回复
     s2SendMode: 'direct', // 'direct' = 低风险直接发出；'queue' = 填入排队栏暂停等你确认
+    allowRegexBlindContinue: false, // 默认关闭正则盲发「继续」，统一由 S1 判断 + S2 生成精准回复
     decisionSmartGate: true, // 仅当末尾包含问句/确认信号/任务等待卡片时调用 S1，省普通闲聊额度
     queueEnabled: true,
     queueMergeByDefault: false, // false = 默认逐条独立发；true = 默认合并到上一条
@@ -247,6 +250,8 @@
   let lastBadgeRenderKey = '';
   let wasGeneratingInThisTab = false;
   let hasCompletedReply = false;
+  let lastRawGeneratingAt = 0;
+  let scanThrottleTimer = null;
   // ==================================================
 
   // ==================== 通用工具函数 ====================
@@ -513,6 +518,20 @@
   }
 
   function isGenerating() {
+    const raw = isGeneratingRaw();
+    const now = Date.now();
+    if (raw) {
+      lastRawGeneratingAt = now;
+      return true;
+    }
+    // 防闪烁滞回：任务模式多步工具切换时停止按钮会短暂消失 300-800ms，保持 1.2s 稳定后再判定结束
+    if (lastRawGeneratingAt > 0 && now - lastRawGeneratingAt < GENERATING_HYSTERESIS_MS) {
+      return true;
+    }
+    return false;
+  }
+
+  function isGeneratingRaw() {
     const SIDENAV_ANCESTOR =
       'bard-sidenav, side-navigation-content, conversations-list, gem-nav-list-item, [data-test-id="conversation"]';
 
@@ -1484,14 +1503,14 @@
           {
             role: 'system',
             content:
-              '你是用户的无人值守代理回复助手。请根据用户最近需求与 AI 助手最后一段提问，写一句简短、自然、能直接推进任务的回复（如采纳推荐方案、确认默认设置、明确继续推进）。严格遵守：1) 仅输出要发送的正文，不要加引号、解释或客套；2) 控制在 1-2 句话（不超过 80 字），与对话语言一致；3) 如果需要用户本人隐私信息、外部账号操作或高风险拍板，只输出 NEED_HUMAN。',
+              '你是用户的无人值守代理回复助手。请结合[用户最近需求]与[AI 最后回复]，代替用户写一句具体、明确、能直接推进下一步的指令回复。严格遵守：1) 禁止只回复空泛的“继续”二字——必须明确指出要执行的下一步动作、采纳的具体推荐方案或验收要求（例如“按推荐方案直接修改并跑验证，完成后汇报结果”）；2) 仅输出要发送的正文，不要加引号、前缀或解释；3) 控制在 1-2 句话（不超过 100 字），与对话语言一致；4) 如果缺少用户私密信息、涉及删除/外发/付费等高风险决策，或存在无明显默认项的分歧选择，只输出 NEED_HUMAN。',
           },
           {
             role: 'user',
-            content: String(contextText || '').slice(-2400),
+            content: String(contextText || '').slice(-3000),
           },
         ],
-        max_tokens: 160,
+        max_tokens: 200,
         temperature: 0.2,
         stream: false,
       };
@@ -1597,6 +1616,9 @@
 
     // 未启用 Decision 或处于熔断期时：若出现任务模式结构化多选卡片，不盲目用正则回复“继续”
     if (!canUseDecision) {
+      if (!settings.allowRegexBlindContinue) {
+        return;
+      }
       if (info.hasStructuredQuestionCard) {
         return;
       }
@@ -1689,16 +1711,13 @@
             return;
           }
 
-          if (verdict.choice === 'auto_continue' && verdict.prob >= DECISION_MIN_CONTINUE_PROB) {
-            doSendReply(CONTINUE_TEXT, `S1(${pct}%)`);
-            return;
-          }
-
-          if (
-            verdict.choice === 'auto_reply_s2' &&
+          // 无论 S1 判定 auto_continue 还是 auto_reply_s2，优先交由 S2（思考2模型）撰写贴合上下文的精准回复，不再机械发“继续”
+          const shouldCallS2 =
             settings.s2AutoReplyEnabled &&
-            verdict.prob >= DECISION_MIN_S2_PROB
-          ) {
+            ((verdict.choice === 'auto_reply_s2' && verdict.prob >= DECISION_MIN_S2_PROB) ||
+              (verdict.choice === 'auto_continue' && verdict.prob >= DECISION_MIN_CONTINUE_PROB));
+
+          if (shouldCallS2) {
             decisionInFlightKey = info.key;
             lastDecisionStatus = `S1(${pct}%)→S2生成中…`;
             markInjected();
@@ -1709,6 +1728,7 @@
               !settings.autoContinue ||
               queue.length > 0 ||
               isScriptSubmitting ||
+              isUserEditingInput() ||
               isGenerating() ||
               hasPendingConfirmationCard()
             ) {
@@ -1763,8 +1783,12 @@
 
         // Decision API 不通/超时 -> 自动静默回退默认正则模式
         lastDecisionStatus = formatDecisionErrorStatus(verdict);
-        console.warn(`[Gemini Auto Allow] Decision API 异常 (${verdict?.kind || 'unknown'})，已自动回退正则模式`);
         markInjected();
+        if (!settings.allowRegexBlindContinue) {
+          console.warn(`[Gemini Auto Allow] Decision API 异常 (${verdict?.kind || 'unknown'})，已跳过盲发「继续」`);
+          return;
+        }
+        console.warn(`[Gemini Auto Allow] Decision API 异常 (${verdict?.kind || 'unknown'})，已自动回退正则模式`);
         if (afterLatest.hasStructuredQuestionCard || !matchesContinueTail(afterLatest.tail)) {
           return;
         }
@@ -1772,7 +1796,9 @@
         return;
       }
 
-      doSendReply(CONTINUE_TEXT, '正则模式');
+      if (settings.allowRegexBlindContinue) {
+        doSendReply(CONTINUE_TEXT, '正则模式');
+      }
     };
 
     if (document.hidden) {
@@ -1797,6 +1823,7 @@
     editingItemId = null;
     wasGeneratingInThisTab = false;
     hasCompletedReply = false;
+    lastRawGeneratingAt = 0;
     if (isNewChatPath(nextPath)) {
       taskModeAppliedForSession = false;
     }
@@ -5334,11 +5361,14 @@
   }
 
   function scheduleScan() {
-    if (scanScheduled) {
+    if (scanScheduled || scanThrottleTimer) {
       return;
     }
     scanScheduled = true;
-    queueMicrotask(scan);
+    scanThrottleTimer = window.setTimeout(() => {
+      scanThrottleTimer = null;
+      scan();
+    }, SCAN_THROTTLE_MS);
   }
 
   function startBackgroundHeartbeat() {

@@ -5,16 +5,20 @@
 </p>
 
 <p align="center">
-  <a href="https://raw.githubusercontent.com/myh333777/gemini-auto-allow-userscript/main/gemini-mcp-auto-allow.user.js"><img src="https://img.shields.io/badge/%E4%B8%80%E9%94%AE%E5%AE%89%E8%A3%85_Userscript-v3.8.0-2B5B84?style=for-the-badge&amp;logo=tampermonkey&amp;logoColor=white" alt="一键安装 Userscript v3.8.0"></a>
+  <a href="https://raw.githubusercontent.com/myh333777/gemini-auto-allow-userscript/main/gemini-mcp-auto-allow.user.js"><img src="https://img.shields.io/badge/%E4%B8%80%E9%94%AE%E5%AE%89%E8%A3%85_Userscript-v3.9.0-2B5B84?style=for-the-badge&amp;logo=tampermonkey&amp;logoColor=white" alt="一键安装 Userscript v3.9.0"></a>
 </p>
 
 <p align="center">
-  <a href="https://raw.githubusercontent.com/myh333777/gemini-auto-allow-userscript/main/gemini-mcp-auto-allow.user.js"><img src="https://img.shields.io/badge/Version-v3.8.0-3776AB?style=flat-square" alt="Version v3.8.0"></a>
+  <a href="https://raw.githubusercontent.com/myh333777/gemini-auto-allow-userscript/main/gemini-mcp-auto-allow.user.js"><img src="https://img.shields.io/badge/Version-v3.9.0-3776AB?style=flat-square" alt="Version v3.9.0"></a>
   <img src="https://img.shields.io/badge/Target-gemini.google.com-4B5563?style=flat-square" alt="Target gemini.google.com">
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-22C55E?style=flat-square" alt="License: MIT"></a>
 </p>
 
-## 核心功能（v3.8.0）
+## 核心功能（v3.9.0）
+
+- **v3.9.0 决策链路升级与防闪烁治理**：
+  - **S1 判断 → 全量交由 S2（`vllm-sr/auto`）写精准回复**：不再在检测到“继续”信号时机械发送空泛的「继续」二字，默认关闭正则盲发；只要 S1 判定可低风险推进，统一交由 S2 结合上下文撰写具体、带目标的回复指令（高风险或分歧自动标 `【🙋待选】` 停给人工）。
+  - **根治界面与标题一闪一闪**：新增 `1.2s` 生成态去抖滞回（任务模式多步工具切换间隙不再误闪空闲）+ `120ms` 扫描节流。
 
 - **v3.8.0 重点修复与体验优化**：
   - **修复排队消息滞留输入框不发送**：严格限定 `getSendButton()` 仅从底部主输入区匹配（`aria-label="发送"` / `arrow_upward`），彻底杜绝左侧边栏历史对话标题含“发送”时误点侧边栏菜单的 Bug。
