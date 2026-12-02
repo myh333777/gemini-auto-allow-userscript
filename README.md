@@ -5,16 +5,21 @@
 </p>
 
 <p align="center">
-  <a href="https://raw.githubusercontent.com/myh333777/gemini-auto-allow-userscript/main/gemini-mcp-auto-allow.user.js"><img src="https://img.shields.io/badge/%E4%B8%80%E9%94%AE%E5%AE%89%E8%A3%85_Userscript-v3.6.0-2B5B84?style=for-the-badge&amp;logo=tampermonkey&amp;logoColor=white" alt="一键安装 Userscript v3.6.0"></a>
+  <a href="https://raw.githubusercontent.com/myh333777/gemini-auto-allow-userscript/main/gemini-mcp-auto-allow.user.js"><img src="https://img.shields.io/badge/%E4%B8%80%E9%94%AE%E5%AE%89%E8%A3%85_Userscript-v3.7.0-2B5B84?style=for-the-badge&amp;logo=tampermonkey&amp;logoColor=white" alt="一键安装 Userscript v3.7.0"></a>
 </p>
 
 <p align="center">
-  <a href="https://raw.githubusercontent.com/myh333777/gemini-auto-allow-userscript/main/gemini-mcp-auto-allow.user.js"><img src="https://img.shields.io/badge/Version-v3.6.0-3776AB?style=flat-square" alt="Version v3.6.0"></a>
+  <a href="https://raw.githubusercontent.com/myh333777/gemini-auto-allow-userscript/main/gemini-mcp-auto-allow.user.js"><img src="https://img.shields.io/badge/Version-v3.7.0-3776AB?style=flat-square" alt="Version v3.7.0"></a>
   <img src="https://img.shields.io/badge/Target-gemini.google.com-4B5563?style=flat-square" alt="Target gemini.google.com">
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-22C55E?style=flat-square" alt="License: MIT"></a>
 </p>
 
-## 核心功能（v3.6.0）
+## 核心功能（v3.7.0）
+
+- **v3.7.0 重点升级**：
+  - **彻底隔离用户输入防误判**：在输入框打字（如输入「继续」「允许」等词）期间自动抑制自动续跑与滞留审批补发，并过滤输入框自身 DOM 变动，不再误判乱跳。
+  - **vLLM S1+S2 内置试用 Key 开箱即用 + 一键「替换 Key」**：默认开启 vLLM S1+S2 智能判断与回复并预置试用 Key；首次生效时弹出温和提示建议替换，控制台内提供独立「🔑 替换 Key」按钮随时更换为你自己的免费 Key。
+  - **矢量 SVG 图标与视觉升级**：右下角浮窗升级为单行磨砂渐变微徽章（盾牌审批 / 堆叠队列 / 循环续跑 / 多标签 + vLLM 呼吸灯点），控制台升级为 iOS 风格滑动开关。
 
 0. **双空格自定义提示词快捷菜单 & 词库管理 + 新对话默认「任务」模式（v3.6.0 新增）**
    - **快速双空格（Space ×2）唤出提示词菜单**：在 Gemini 输入框内连续敲两次空格即弹出快捷选词面板，支持关键词实时搜索、分类筛选、`↑/↓` 切换、`1-9` 数字快选、`Enter` 插入、`Shift+Enter` 插入并发送、`Tab` 仅插入、`Esc` 关闭，自动清理触发空格不留多余空白，并支持 `{{cursor}}` 光标占位符。

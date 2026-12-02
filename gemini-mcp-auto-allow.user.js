@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Gemini MCP & Task Auto Always Allow (+ Prompt Queue & Multi-Tab)
 // @namespace    https://github.com/myh333777/gemini-auto-allow-userscript
-// @version      3.6.0
-// @description  自动放行 Gemini 工具/任务权限审批卡片；修复多会话侧边栏误判生成中导致的错误排队；支持双空格唤出自定义提示词快捷菜单与提示词管理；新对话默认自动切换「任务」模式；精准监测侧边栏小旗并后台打开/完工自动关闭；接入 vLLM S1+S2 双系统智能判断与回复；支持回车消息排队、紧凑窄窗主题与可拖动浮窗。
+// @version      3.7.0
+// @description  自动放行 Gemini 工具/任务权限审批卡片；全面升级矢量 SVG 图标与磨砂胶囊浮窗；内置 vLLM S1+S2 试用 Key 开箱即用并支持一键替换 Key；彻底隔离用户输入防止打「继续」时误判乱跳；双空格唤出自定义提示词菜单与词库管理；新对话默认自动切换「任务」模式；支持回车消息排队与多标签总览。
 // @author       myh333777
 // @match        https://gemini.google.com/*
 // @homepageURL  https://github.com/myh333777/gemini-auto-allow-userscript
@@ -19,12 +19,13 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '3.6.0';
+  const SCRIPT_VERSION = '3.7.0';
   const STORAGE_SETTINGS_KEY = 'gemini_aa_settings_v3';
   const STORAGE_QUEUE_PREFIX = 'gemini_aa_queue_v3:';
   const STORAGE_OPENED_FLAGS_KEY = 'gemini_aa_opened_flags_v3';
   const STORAGE_UI_POS_KEY = 'gemini_aa_ui_pos_v3';
   const STORAGE_PROMPTS_KEY = 'gemini_aa_prompts_v1';
+  const STORAGE_TRIAL_HINT_KEY = 'gemini_aa_trial_key_hint_v1';
   const TAB_CHANNEL_NAME = 'gemini-auto-allow-v3-tabs';
   const TAB_ID = `tab_${Math.random().toString(36).slice(2, 9)}`;
 
@@ -53,16 +54,18 @@
   const DEFAULT_VLLM_BASE_URL = 'https://app.vllm-sr.ai';
   const DEFAULT_S1_MODEL = 'vllm-sr/d3-flash';
   const DEFAULT_S2_MODEL = 'vllm-sr/auto';
+  const DEFAULT_TRIAL_VLLM_KEY = 'sk-vsr-st6mspw5AtlK7h6RZkPB4qBPAmf3VUY3fOahOgTPSqI';
   // ================================================
 
   const DEFAULT_SETTINGS = {
     autoApprove: true,
     fallbackToChatOrOnce: true,
     autoContinue: true,
-    decisionEnabled: false, // 开启后调用 vLLM S1+S2 双系统判断是否可继续或生成恰当回复；不可达自动回退正则
+    decisionEnabled: true, // 默认开启 vLLM S1+S2 双系统（内置试用 Key 开箱即用，可一键替换为自己的 Key）
     decisionApiUrl: DEFAULT_VLLM_BASE_URL, // 默认官方统一网关（支持填基址或完整 /v1/systemone 地址，仅存本机 localStorage）
     decisionModel: DEFAULT_S1_MODEL,
-    decisionApiKey: '', // 免费 sk-vsr- Key（S1 与 S2 共用；自建免 Key 网关可留空）
+    decisionApiKey: DEFAULT_TRIAL_VLLM_KEY, // 内置试用 Key，建议在面板点击「替换 Key」换为自己的免费 Key
+    vllmTrialMigrated: true,
     s2AutoReplyEnabled: true, // S1 判定可低风险代答时，调用 S2 (vllm-sr/auto) 生成恰当短回复
     s2SendMode: 'direct', // 'direct' = 低风险直接发出；'queue' = 填入排队栏暂停等你确认
     decisionSmartGate: true, // 仅当末尾包含问句/确认信号/任务等待卡片时调用 S1，省普通闲聊额度
@@ -87,6 +90,13 @@
         }
         if (!merged.decisionModel || !String(merged.decisionModel).trim()) {
           merged.decisionModel = DEFAULT_S1_MODEL;
+        }
+        if (!parsed.vllmTrialMigrated) {
+          if (!merged.decisionApiKey || !String(merged.decisionApiKey).trim()) {
+            merged.decisionApiKey = DEFAULT_TRIAL_VLLM_KEY;
+            merged.decisionEnabled = true;
+          }
+          merged.vllmTrialMigrated = true;
         }
         if (merged.s2SendMode !== 'direct' && merged.s2SendMode !== 'queue') {
           merged.s2SendMode = 'direct';
@@ -232,6 +242,9 @@
   let lastSpaceAt = 0;
   let lastSpaceEditor = null;
   let taskModeAppliedForSession = false;
+  let lastUserInputAt = 0;
+  let lastAutoApproveClickAt = 0;
+  let lastBadgeRenderKey = '';
   // ==================================================
 
   // ==================== 通用工具函数 ====================
@@ -555,6 +568,27 @@
     return document.querySelectorAll('user-query, .user-query-container').length;
   }
 
+  function isUsingTrialKey() {
+    return (settings.decisionApiKey || '').trim() === DEFAULT_TRIAL_VLLM_KEY;
+  }
+
+  // 用户正在输入框中打字/编辑时，绝不作为自动续跑或滞留审批的判别与触发条件
+  function isUserEditingInput() {
+    if (isScriptSubmitting) {
+      return false;
+    }
+    const editor = getEditor();
+    if (!editor) {
+      return false;
+    }
+    if (getEditorRawText(editor).length > 0) {
+      return true;
+    }
+    const active = document.activeElement;
+    const focused = Boolean(active && (active === editor || editor.contains(active)));
+    return focused && Date.now() - lastUserInputAt < 4000;
+  }
+
   // 稳健填充并提交：等待发送按钮激活 + 滞留自动重试
   function fillAndSubmitPrompt(text, onDone) {
     const editor = getEditor();
@@ -748,6 +782,7 @@
 
         triggerClick(targetButton);
         clickCount += 1;
+        lastAutoApproveClickAt = Date.now();
         markInjected();
         console.info(
           `[Gemini Auto Allow] 已自动点击「${label}」（第 ${state.attempts} 次尝试，${document.hidden ? '后台' : '前台'}）`
@@ -765,6 +800,18 @@
   // 滞留审批文本自动补发（点击允许后偶发卡在输入框未提交）
   function flushStuckApprovalInput() {
     if (!settings.autoApprove || isScriptSubmitting || isGenerating() || hasPendingConfirmationCard()) {
+      return;
+    }
+    // 仅在脚本刚自动点过审批按钮的 12 秒内兜底补发，且绝不干扰用户正在输入的内容
+    if (!lastAutoApproveClickAt || Date.now() - lastAutoApproveClickAt > 12000) {
+      return;
+    }
+    if (Date.now() - lastUserInputAt < 3000) {
+      return;
+    }
+    const activeEl = document.activeElement;
+    const editorForFocus = getEditor();
+    if (editorForFocus && activeEl && (activeEl === editorForFocus || editorForFocus.contains(activeEl))) {
       return;
     }
 
@@ -1081,7 +1128,10 @@
   }
 
   function getVisibleQuestionCardText() {
-    const mainArea = document.querySelector('chat-window, main, .conversation-container') || document.body;
+    const mainArea =
+      document.querySelector('chat-window') ||
+      document.querySelector('.conversation-container') ||
+      document.body;
     if (!mainArea) {
       return '';
     }
@@ -1465,6 +1515,7 @@
       !settings.autoContinue ||
       queue.length > 0 ||
       isScriptSubmitting ||
+      isUserEditingInput() ||
       consecutiveContinues >= MAX_CONSECUTIVE_CONTINUES
     ) {
       if (pendingContinueTimer) {
@@ -1546,6 +1597,7 @@
         !settings.autoContinue ||
         queue.length > 0 ||
         isScriptSubmitting ||
+        isUserEditingInput() ||
         isGenerating() ||
         hasPendingConfirmationCard()
       ) {
@@ -1566,6 +1618,7 @@
           !settings.autoContinue ||
           queue.length > 0 ||
           isScriptSubmitting ||
+          isUserEditingInput() ||
           isGenerating() ||
           hasPendingConfirmationCard()
         ) {
@@ -1577,6 +1630,7 @@
         }
 
         if (verdict && verdict.ok) {
+          maybeShowTrialKeyHint();
           const pct = Math.round(verdict.prob * 100);
           const riskPct = Math.round((verdict.riskProb || 0) * 100);
           const isHighRisk = (verdict.riskProb || 0) >= DECISION_MAX_RISK_PROB;
@@ -2261,37 +2315,93 @@
         right: 16px;
         bottom: 118px;
         z-index: 99999;
-        padding: 5px 11px;
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        white-space: nowrap;
+        padding: 6px 12px;
         border-radius: 999px;
-        border: 1px solid rgba(255,255,255,0.16);
-        background: rgba(24, 25, 29, 0.88);
+        border: 1px solid rgba(138, 180, 248, 0.24);
+        background: linear-gradient(135deg, rgba(24, 27, 36, 0.92), rgba(16, 18, 25, 0.94));
         color: #e8eaed;
         font-size: 11px;
+        font-weight: 500;
         line-height: 16px;
         cursor: grab;
         user-select: none;
         touch-action: none;
-        backdrop-filter: blur(8px);
-        box-shadow: 0 4px 14px rgba(0,0,0,0.28);
-        opacity: 0.86;
-        transition: opacity 0.15s ease, border-color 0.15s ease;
+        backdrop-filter: blur(12px);
+        box-shadow: 0 6px 20px rgba(0,0,0,0.34), inset 0 1px 0 rgba(255,255,255,0.08);
+        opacity: 0.92;
+        transition: opacity 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease, transform 0.16s ease;
       }
       #gemini-aa-badge:active { cursor: grabbing; }
-      #gemini-aa-badge:hover { opacity: 1; border-color: rgba(138, 180, 248, 0.6); }
+      #gemini-aa-badge:hover {
+        opacity: 1;
+        border-color: rgba(138, 180, 248, 0.65);
+        box-shadow: 0 8px 24px rgba(0,0,0,0.44), 0 0 0 1px rgba(138,180,248,0.2);
+      }
+      .gaa-b-chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 3px;
+        padding: 1px 6px;
+        border-radius: 999px;
+        background: rgba(255,255,255,0.05);
+        color: #d2e3fc;
+        font-variant-numeric: tabular-nums;
+      }
+      .gaa-b-chip.off { opacity: 0.45; color: #9aa0a6; }
+      .gaa-b-chip.approve { color: #81c995; background: rgba(129,201,149,0.12); }
+      .gaa-b-chip.queue.has-items { color: #fdd663; background: rgba(253,214,99,0.16); }
+      .gaa-b-chip.cont { color: #8ab4f8; background: rgba(138,180,248,0.12); }
+      .gaa-b-chip.tabs { color: #c58af9; background: rgba(197,138,249,0.12); }
+      .gaa-b-chip.tabs.alert { color: #f28b82; background: rgba(242,139,130,0.18); }
+      .gaa-b-dot {
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        background: #81c995;
+        box-shadow: 0 0 6px rgba(129,201,149,0.85);
+        flex-shrink: 0;
+      }
+      .gaa-b-dot.trial {
+        background: #fdd663;
+        box-shadow: 0 0 6px rgba(253,214,99,0.85);
+      }
+      #gemini-aa-toast {
+        position: fixed;
+        right: 18px;
+        bottom: 162px;
+        z-index: 100002;
+        max-width: 340px;
+        padding: 10px 12px;
+        border-radius: 12px;
+        border: 1px solid rgba(253, 214, 99, 0.45);
+        background: rgba(24, 26, 34, 0.96);
+        backdrop-filter: blur(12px);
+        box-shadow: 0 12px 32px rgba(0,0,0,0.48);
+        color: #e8eaed;
+        font-size: 12px;
+        line-height: 1.5;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
       #gemini-aa-popover {
         position: fixed;
         right: 16px;
         bottom: 154px;
         z-index: 99999;
-        width: 300px;
-        max-height: 70vh;
+        width: 332px;
+        max-height: 76vh;
         overflow-y: auto;
-        border-radius: 12px;
-        border: 1px solid rgba(255,255,255,0.14);
-        background: rgba(24, 25, 30, 0.96);
-        box-shadow: 0 10px 30px rgba(0,0,0,0.45);
-        backdrop-filter: blur(12px);
-        padding: 12px;
+        border-radius: 15px;
+        border: 1px solid rgba(138, 180, 248, 0.22);
+        background: linear-gradient(160deg, rgba(25, 28, 37, 0.97), rgba(18, 20, 27, 0.98));
+        box-shadow: 0 14px 40px rgba(0,0,0,0.55), inset 0 1px 0 rgba(255,255,255,0.06);
+        backdrop-filter: blur(16px);
+        padding: 13px;
         font-size: 12px;
         display: none;
       }
@@ -2314,6 +2424,39 @@
         gap: 8px;
       }
       .gaa-switch {
+        position: relative;
+        width: 34px;
+        height: 18px;
+        padding: 0;
+        border-radius: 999px;
+        border: 1px solid rgba(255,255,255,0.16);
+        background: rgba(255,255,255,0.1);
+        color: transparent;
+        font-size: 0;
+        cursor: pointer;
+        flex-shrink: 0;
+        transition: background 0.18s ease, border-color 0.18s ease;
+      }
+      .gaa-switch::after {
+        content: '';
+        position: absolute;
+        top: 2px;
+        left: 2px;
+        width: 12px;
+        height: 12px;
+        border-radius: 50%;
+        background: #9aa0a6;
+        transition: transform 0.18s ease, background 0.18s ease;
+      }
+      .gaa-switch.on {
+        background: rgba(138, 180, 248, 0.32);
+        border-color: rgba(138, 180, 248, 0.78);
+      }
+      .gaa-switch.on::after {
+        transform: translateX(16px);
+        background: #8ab4f8;
+      }
+      .gaa-switch-text {
         padding: 2px 9px;
         border-radius: 999px;
         border: 1px solid rgba(255,255,255,0.18);
@@ -2322,7 +2465,7 @@
         font-size: 11px;
         cursor: pointer;
       }
-      .gaa-switch.on {
+      .gaa-switch-text.on {
         background: rgba(138, 180, 248, 0.22);
         border-color: rgba(138, 180, 248, 0.65);
         color: #8ab4f8;
@@ -3468,7 +3611,8 @@
       keyHeader.style.cssText =
         'display:flex;align-items:center;justify-content:space-between;font-size:11px;color:#bdc1c6;';
       const keyTitle = document.createElement('span');
-      keyTitle.textContent = '单 Key 驱动 S1 判断 + S2 恰当回复';
+      keyTitle.style.cssText = 'display:inline-flex;align-items:center;gap:5px;font-weight:600;color:#e8eaed;';
+      keyTitle.append(createSvgIcon('sparkles', 13), document.createTextNode('vLLM S1+S2 双系统'));
       const getKeyLink = document.createElement('a');
       getKeyLink.href = DEFAULT_VLLM_BASE_URL;
       getKeyLink.target = '_blank';
@@ -3477,6 +3621,46 @@
       getKeyLink.style.cssText = 'color:#8ab4f8;text-decoration:none;font-size:11px;';
       keyHeader.append(keyTitle, getKeyLink);
       box.appendChild(keyHeader);
+
+      // 试用 Key 提醒 + 独立「替换 Key」按钮
+      const keyBanner = document.createElement('div');
+      keyBanner.style.cssText =
+        'display:flex;align-items:center;justify-content:space-between;gap:6px;padding:5px 7px;border-radius:7px;font-size:11px;' +
+        (isUsingTrialKey()
+          ? 'background:rgba(253,214,99,0.12);border:1px solid rgba(253,214,99,0.32);color:#fdd663;'
+          : 'background:rgba(129,201,149,0.12);border:1px solid rgba(129,201,149,0.3);color:#81c995;');
+      const keyBannerTxt = document.createElement('span');
+      keyBannerTxt.style.cssText = 'line-height:1.35;';
+      keyBannerTxt.textContent = isUsingTrialKey()
+        ? '当前为内置试用 Key，建议替换为专属 Key'
+        : settings.decisionApiKey
+          ? '已使用你的自定义 Key'
+          : '未配置 Key（当前走正则兜底）';
+      const replaceKeyBtn = document.createElement('button');
+      replaceKeyBtn.type = 'button';
+      replaceKeyBtn.className = 'gaa-btn active';
+      replaceKeyBtn.style.cssText = 'white-space:nowrap;display:inline-flex;align-items:center;gap:4px;';
+      replaceKeyBtn.append(createSvgIcon('key', 11), document.createTextNode('替换 Key'));
+      replaceKeyBtn.addEventListener('click', () => {
+        const current = isUsingTrialKey() ? '' : settings.decisionApiKey || '';
+        const next = window.prompt(
+          '请输入你的 vLLM-SR Key（sk-vsr-...，可到 app.vllm-sr.ai 免费领取；留空则恢复内置试用 Key）：',
+          current
+        );
+        if (next === null) {
+          return;
+        }
+        const trimmed = next.trim();
+        settings.decisionApiKey = trimmed || DEFAULT_TRIAL_VLLM_KEY;
+        decisionBackoffUntil = 0;
+        lastHandledResponseKey = '';
+        lastDecisionStatus = trimmed ? '✅ 已替换为自定义 Key' : '已恢复内置试用 Key';
+        saveSettings();
+        markInjected();
+        renderPopover();
+      });
+      keyBanner.append(keyBannerTxt, replaceKeyBtn);
+      box.appendChild(keyBanner);
 
       let inputSaveTimer = null;
       const mkInput = (placeholder, value, onSave, isSecret) => {
@@ -3520,7 +3704,7 @@
       s2Row.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11px;';
       const s2ToggleBtn = document.createElement('button');
       s2ToggleBtn.type = 'button';
-      s2ToggleBtn.className = `gaa-switch ${settings.s2AutoReplyEnabled ? 'on' : ''}`;
+      s2ToggleBtn.className = `gaa-switch-text ${settings.s2AutoReplyEnabled ? 'on' : ''}`;
       s2ToggleBtn.textContent = settings.s2AutoReplyEnabled ? 'S2 恰当回复: 开' : 'S2 恰当回复: 关';
       s2ToggleBtn.addEventListener('click', () => {
         settings.s2AutoReplyEnabled = !settings.s2AutoReplyEnabled;
@@ -3682,6 +3866,87 @@
     }
   }
 
+  function createSvgIcon(name, size = 13) {
+    const NS = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(NS, 'svg');
+    svg.setAttribute('width', String(size));
+    svg.setAttribute('height', String(size));
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '2');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.style.flexShrink = '0';
+
+    const paths = {
+      shield: ['M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z', 'M9 12l2 2 4-4'],
+      queue: ['M12 2L2 7l10 5 10-5-10-5z', 'M2 17l10 5 10-5', 'M2 12l10 5 10-5'],
+      repeat: ['M21 12a9 9 0 1 1-2.64-6.36', 'M21 3v6h-6'],
+      tabs: ['M4 6h16M4 12h16M4 18h10'],
+      sparkles: [
+        'M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2L12 3z',
+        'M19 3v4M17 5h4',
+      ],
+      key: ['M21 2l-2 2m-7.6 7.6a5.5 5.5 0 1 1-7.78 7.78 5.5 5.5 0 0 1 7.78-7.78zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4'],
+    };
+    for (const d of paths[name] || paths.sparkles) {
+      const p = document.createElementNS(NS, 'path');
+      p.setAttribute('d', d);
+      svg.appendChild(p);
+    }
+    return svg;
+  }
+
+  function maybeShowTrialKeyHint() {
+    if (!isUsingTrialKey()) {
+      return;
+    }
+    try {
+      if (localStorage.getItem(STORAGE_TRIAL_HINT_KEY) === '1') {
+        return;
+      }
+      localStorage.setItem(STORAGE_TRIAL_HINT_KEY, '1');
+    } catch (_) {
+      return;
+    }
+    ensureUI();
+    if (!uiRoot || document.getElementById('gemini-aa-toast')) {
+      return;
+    }
+    const toast = document.createElement('div');
+    toast.id = 'gemini-aa-toast';
+    const msg = document.createElement('div');
+    msg.textContent =
+      '✨ vLLM S1+S2 智能决策已使用内置试用 Key 生效！为避免共享额度限流，建议替换为你自己的免费专属 Key。';
+    const row = document.createElement('div');
+    row.style.cssText = 'display:flex;align-items:center;justify-content:flex-end;gap:6px;';
+    const goBtn = document.createElement('button');
+    goBtn.type = 'button';
+    goBtn.className = 'gaa-btn active';
+    goBtn.textContent = '🔑 立即替换 Key';
+    goBtn.addEventListener('click', () => {
+      toast.remove();
+      popoverOpen = true;
+      if (popoverEl) {
+        popoverEl.classList.add('open');
+        renderPopover();
+        positionPopover();
+      }
+    });
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'gaa-btn';
+    closeBtn.textContent = '知道了';
+    closeBtn.addEventListener('click', () => toast.remove());
+    row.append(closeBtn, goBtn);
+    toast.append(msg, row);
+    uiRoot.appendChild(toast);
+    window.setTimeout(() => {
+      if (toast.isConnected) toast.remove();
+    }, 15000);
+  }
+
   function updateBadge() {
     ensureUI();
     if (!badgeBtn) {
@@ -3689,22 +3954,71 @@
     }
     const peers = getActivePeerTabs();
     const approvalPeers = peers.filter((p) => p.state === 'approval').length;
-    const parts = [
-      `审批:${settings.autoApprove ? clickCount : '关'}`,
-      `排队:${settings.queueEnabled ? queue.length : '关'}`,
-      `续:${settings.autoContinue ? `${consecutiveContinues}/${MAX_CONSECUTIVE_CONTINUES}` : '关'}`,
-    ];
+    const totalTabs = peers.length + 1;
+    const renderKey = [
+      settings.autoApprove ? clickCount : 'off',
+      settings.queueEnabled ? queue.length : 'off',
+      settings.autoContinue ? consecutiveContinues : 'off',
+      totalTabs,
+      approvalPeers,
+      settings.decisionEnabled ? (isUsingTrialKey() ? 'trial' : 'custom') : 'off',
+    ].join('|');
+    if (renderKey === lastBadgeRenderKey && badgeBtn.childElementCount > 0) {
+      return;
+    }
+    lastBadgeRenderKey = renderKey;
+    badgeBtn.replaceChildren();
+
+    const mkChip = (iconName, text, cls, title) => {
+      const span = document.createElement('span');
+      span.className = `gaa-b-chip ${cls}`;
+      span.title = title;
+      span.append(createSvgIcon(iconName, 12), document.createTextNode(text));
+      return span;
+    };
+
+    badgeBtn.append(
+      mkChip(
+        'shield',
+        settings.autoApprove ? String(clickCount) : '关',
+        settings.autoApprove ? 'approve' : 'off',
+        `自动审批：${settings.autoApprove ? `已放行 ${clickCount} 次` : '已关闭'}`
+      ),
+      mkChip(
+        'queue',
+        settings.queueEnabled ? String(queue.length) : '关',
+        settings.queueEnabled ? (queue.length > 0 ? 'queue has-items' : 'queue') : 'off',
+        `待发队列：${settings.queueEnabled ? `${queue.length} 条` : '已关闭'}`
+      ),
+      mkChip(
+        'repeat',
+        settings.autoContinue ? `${consecutiveContinues}/${MAX_CONSECUTIVE_CONTINUES}` : '关',
+        settings.autoContinue ? 'cont' : 'off',
+        `自动续跑：${settings.autoContinue ? `${consecutiveContinues}/${MAX_CONSECUTIVE_CONTINUES}` : '已关闭'}`
+      )
+    );
+
     if (peers.length > 0) {
-      parts.push(
-        approvalPeers > 0
-          ? `标签:${peers.length + 1}(⚠️${approvalPeers})`
-          : `标签:${peers.length + 1}`
+      badgeBtn.append(
+        mkChip(
+          'tabs',
+          approvalPeers > 0 ? `${totalTabs}·!${approvalPeers}` : String(totalTabs),
+          approvalPeers > 0 ? 'tabs alert' : 'tabs',
+          `多标签总览：共 ${totalTabs} 个 Gemini 标签${approvalPeers > 0 ? `（${approvalPeers} 个待审批）` : ''}`
+        )
       );
     }
-    const nextText = parts.join(' | ');
-    if (badgeBtn.textContent !== nextText) {
-      badgeBtn.textContent = nextText;
+
+    if (settings.decisionEnabled) {
+      const dot = document.createElement('span');
+      dot.className = `gaa-b-dot ${isUsingTrialKey() ? 'trial' : ''}`;
+      dot.title = isUsingTrialKey()
+        ? 'vLLM S1+S2 运行中（内置试用 Key，点开可一键替换）'
+        : 'vLLM S1+S2 运行中（自定义 Key）';
+      badgeBtn.append(dot);
     }
+
+    badgeBtn.title = `Gemini 自动助手 v${SCRIPT_VERSION}（点击展开控制台 / 拖动调整位置）`;
   }
 
   function markInjected() {
@@ -4956,6 +5270,29 @@
   initTabChannel();
   markInjected();
 
+  // 记录用户主动输入时间，彻底隔离输入框打字过程（防打“继续”等词时误判乱跳）
+  const markUserTyping = (e) => {
+    if (isScriptSubmitting || (e && e.isTrusted === false)) {
+      return;
+    }
+    const editor = getEditor();
+    if (!editor) {
+      return;
+    }
+    const t = e?.target;
+    if (t && (t === editor || editor.contains(t))) {
+      lastUserInputAt = Date.now();
+      if (pendingContinueTimer) {
+        clearTimeout(pendingContinueTimer);
+        pendingContinueTimer = null;
+      }
+    }
+  };
+  document.addEventListener('input', markUserTyping, true);
+  document.addEventListener('keydown', markUserTyping, true);
+  document.addEventListener('compositionstart', markUserTyping, true);
+  document.addEventListener('compositionend', markUserTyping, true);
+
   document.addEventListener('click', (e) => {
     const closeBtn = e.target?.closest?.('button[aria-label="Close sidebar"], button[aria-label*="收起侧边栏"]');
     if (closeBtn) {
@@ -4998,7 +5335,13 @@
 
   const observer = new MutationObserver((mutations) => {
     const hasExternalMutation = mutations.some(
-      (m) => !uiRoot || !uiRoot.contains(m.target)
+      (m) => {
+        const t = m.target;
+        if (uiRoot && uiRoot.contains(t)) return false;
+        const el = t && t.nodeType === 1 ? t : t?.parentElement;
+        if (el && el.closest && el.closest('rich-textarea, .ql-editor')) return false;
+        return true;
+      }
     );
     if (hasExternalMutation) {
       scheduleScan();
