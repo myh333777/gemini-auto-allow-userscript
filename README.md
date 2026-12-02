@@ -5,16 +5,21 @@
 </p>
 
 <p align="center">
-  <a href="https://raw.githubusercontent.com/myh333777/gemini-auto-allow-userscript/main/gemini-mcp-auto-allow.user.js"><img src="https://img.shields.io/badge/%E4%B8%80%E9%94%AE%E5%AE%89%E8%A3%85_Userscript-v3.9.2-2B5B84?style=for-the-badge&amp;logo=tampermonkey&amp;logoColor=white" alt="一键安装 Userscript v3.9.2"></a>
+  <a href="https://raw.githubusercontent.com/myh333777/gemini-auto-allow-userscript/main/gemini-mcp-auto-allow.user.js"><img src="https://img.shields.io/badge/%E4%B8%80%E9%94%AE%E5%AE%89%E8%A3%85_Userscript-v4.0.0-2B5B84?style=for-the-badge&amp;logo=tampermonkey&amp;logoColor=white" alt="一键安装 Userscript v4.0.0"></a>
 </p>
 
 <p align="center">
-  <a href="https://raw.githubusercontent.com/myh333777/gemini-auto-allow-userscript/main/gemini-mcp-auto-allow.user.js"><img src="https://img.shields.io/badge/Version-v3.9.2-3776AB?style=flat-square" alt="Version v3.9.2"></a>
+  <a href="https://raw.githubusercontent.com/myh333777/gemini-auto-allow-userscript/main/gemini-mcp-auto-allow.user.js"><img src="https://img.shields.io/badge/Version-v4.0.0-3776AB?style=flat-square" alt="Version v4.0.0"></a>
   <img src="https://img.shields.io/badge/Target-gemini.google.com-4B5563?style=flat-square" alt="Target gemini.google.com">
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-22C55E?style=flat-square" alt="License: MIT"></a>
 </p>
 
-## 核心功能（v3.9.2）
+## 核心功能（v4.0.0）
+
+- **v4.0.0 融合多账号 5小时/周度额度监控（右侧双圆环进度条）**：
+  - **贴边双圆环进度条**：右侧极简竖条新增「5小时额度」与「周度额度」两个矢量 SVG 圆环进度条（中间直显当前账号百分比，绿/蓝/黄/红动态变色，悬停看精准重置倒计时）。
+  - **全量多账号动态探测**：点开任一圆环即可查看全部已登录 Google 账号（自动动态探测 `/u/0`~`/u/9`，不再受限于 3 个账号，支持一键新标签切换账号）。
+  - **智能刷新优化**：跨标签页共享 `localStorage` 缓存（2 分钟 TTL）+ 仅前台标签每 3 分钟自动刷新 + 单轮回复结束后 12 秒自动刷新当前账号，多开标签零冗余请求。
 
 - **v3.9.2 后台 Subagent 运行态精准识别**：
   - 新增 `remy-subagents-status-row` + `thinking-dots-animation` 监测：当主回复气泡已结束但后台仍有子代理（Subagent）运行时，自动判定为运行态，侧边栏标签页显示 **`【🤖子代理1/2】`**（不再误标 `【✅完成】`、不再提前触发 S1/S2 自动回复或误关标签）。

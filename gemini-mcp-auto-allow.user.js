@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Gemini MCP & Task Auto Always Allow (+ Prompt Queue & Multi-Tab)
 // @namespace    https://github.com/myh333777/gemini-auto-allow-userscript
-// @version      3.9.2
-// @description  自动放行 Gemini 工具/任务权限审批卡片；S1 决策判断后统一交由 S2（vllm-sr/auto）生成贴合上下文的精准回复（告别盲发「继续」）；新增 1.2s 生成态防闪烁滞回与 120ms 扫描节流；修复侧边栏劫持发送按钮；空输入框点击弹出提示词菜单；侧边栏【⚡运行 / ✅完成 / ⏳审批 / 🙋待选 / 📋排队】状态；右侧贴边极简双钮；新对话默认切「任务」模式。
+// @version      4.0.0
+// @description  全能 Gemini 网页版增强助手：融合多账号 5小时/周度额度监控（右侧贴边双圆环进度条 + 点开看全部已登录账号 + 跨标签共享缓存智能刷新）；后台 Subagent 运行态精准识别（【🤖子代理N/M】）；S1 决策 + S2（vllm-sr/auto）精准代答；自动放行权限审批；空输入框点击弹出提示词菜单与词库管理；新对话默认切「任务」模式；回车消息排队与多标签总览。
 // @author       myh333777
 // @match        https://gemini.google.com/*
 // @homepageURL  https://github.com/myh333777/gemini-auto-allow-userscript
@@ -19,13 +19,14 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '3.9.2';
+  const SCRIPT_VERSION = '4.0.0';
   const STORAGE_SETTINGS_KEY = 'gemini_aa_settings_v3';
   const STORAGE_QUEUE_PREFIX = 'gemini_aa_queue_v3:';
   const STORAGE_OPENED_FLAGS_KEY = 'gemini_aa_opened_flags_v3';
   const STORAGE_UI_POS_KEY = 'gemini_aa_ui_pos_v3';
   const STORAGE_PROMPTS_KEY = 'gemini_aa_prompts_v1';
   const STORAGE_TRIAL_HINT_KEY = 'gemini_aa_trial_key_hint_v1';
+  const STORAGE_QUOTA_CACHE_KEY = 'gemini_aa_quota_cache_v1';
   const TAB_CHANNEL_NAME = 'gemini-auto-allow-v3-tabs';
   const TAB_ID = `tab_${Math.random().toString(36).slice(2, 9)}`;
 
@@ -58,6 +59,9 @@
   const DEFAULT_TRIAL_VLLM_KEY = 'sk-vsr-st6mspw5AtlK7h6RZkPB4qBPAmf3VUY3fOahOgTPSqI';
   const GENERATING_HYSTERESIS_MS = 1200; // 工具调用间隙停止按钮短暂消失时不立刻翻空闲，消除界面/标题闪烁
   const SCAN_THROTTLE_MS = 120; // DOM 变动扫描节流，避免高频重绘抖动
+  const QUOTA_CACHE_TTL_MS = 2 * 60 * 1000; // 多标签共享额度缓存 2 分钟
+  const QUOTA_AUTO_REFRESH_MS = 3 * 60 * 1000; // 前台标签每 3 分钟自动检查刷新
+  const QUOTA_MAX_ACCOUNT_SCAN = 10; // 动态探测 /u/0 ~ /u/9（连续 2 个未登录自动早停）
   // ================================================
 
   const DEFAULT_SETTINGS = {
@@ -81,6 +85,7 @@
     titleStatusEnabled: true,
     promptMenuEnabled: true, // 双空格唤出自定义提示词快捷菜单
     autoTaskModeOnNewChat: true, // 打开新对话时默认自动切换到「任务」模式
+    quotaMonitorEnabled: true, // 右侧边栏显示当前账号 5小时/周度额度圆环进度条，点击查看全部账号
   };
 
   function loadSettings() {
@@ -253,6 +258,16 @@
   let hasCompletedReply = false;
   let lastRawGeneratingAt = 0;
   let scanThrottleTimer = null;
+
+  // 多账号额度监控状态
+  let quotaAccountsData = {};
+  let quotaLastFetchAt = 0;
+  let quotaFetchInFlight = false;
+  let quotaPopoverEl = null;
+  let quotaPopoverOpen = false;
+  let quota5hRingBtn = null;
+  let quotaWeekRingBtn = null;
+  let quotaPostReplyTimer = null;
   // ==================================================
 
   // ==================== 通用工具函数 ====================
@@ -1940,6 +1955,7 @@
     } else if (state === 'idle' && wasGeneratingInThisTab) {
       wasGeneratingInThisTab = false;
       hasCompletedReply = true;
+      schedulePostReplyQuotaRefresh();
     }
     let prefix = '';
     if (state === 'approval') {
@@ -2487,6 +2503,103 @@
       .gaa-edge-btn.prompt-btn { color: #fdd663; }
       .gaa-edge-btn.prompt-btn:hover { background: rgba(253, 214, 99, 0.18); color: #fde293; }
       .gaa-edge-btn.active { background: rgba(138, 180, 248, 0.22); color: #8ab4f8; }
+      .gaa-edge-divider {
+        height: 1px;
+        margin: 2px 4px;
+        background: rgba(255,255,255,0.1);
+      }
+      .gaa-ring-btn {
+        position: relative;
+        width: 30px;
+        height: 30px;
+        padding: 0;
+        border: none;
+        border-radius: 9px;
+        background: transparent;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        cursor: pointer;
+        transition: background 0.14s ease, transform 0.14s ease;
+      }
+      .gaa-ring-btn:hover {
+        background: rgba(255,255,255,0.09);
+        transform: scale(1.06);
+      }
+      .gaa-ring-btn.active {
+        background: rgba(138, 180, 248, 0.2);
+      }
+      #gemini-aa-quota-popover {
+        position: fixed;
+        right: 44px;
+        top: 50%;
+        transform: translateY(-50%);
+        z-index: 99999;
+        width: 316px;
+        max-height: 82vh;
+        overflow-y: auto;
+        border-radius: 14px;
+        border: 1px solid rgba(138, 180, 248, 0.24);
+        background: linear-gradient(160deg, rgba(24, 27, 36, 0.97), rgba(16, 18, 25, 0.98));
+        box-shadow: 0 14px 42px rgba(0,0,0,0.56), inset 0 1px 0 rgba(255,255,255,0.06);
+        backdrop-filter: blur(16px);
+        padding: 12px;
+        font-size: 12px;
+        color: #e8eaed;
+        display: none;
+      }
+      #gemini-aa-quota-popover.open { display: block; }
+      .gaa-q-card {
+        padding: 9px 10px;
+        border-radius: 10px;
+        border: 1px solid rgba(255,255,255,0.08);
+        background: rgba(255,255,255,0.035);
+        margin-bottom: 8px;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+      .gaa-q-card.current {
+        border-color: rgba(138, 180, 248, 0.45);
+        background: rgba(138, 180, 248, 0.08);
+      }
+      .gaa-q-card-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+      }
+      .gaa-q-email {
+        font-weight: 600;
+        font-size: 12px;
+        color: #e8eaed;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .gaa-q-bar-row {
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+      }
+      .gaa-q-bar-meta {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        font-size: 11px;
+        color: #bdc1c6;
+      }
+      .gaa-q-bar-track {
+        height: 5px;
+        border-radius: 999px;
+        background: rgba(255,255,255,0.1);
+        overflow: hidden;
+      }
+      .gaa-q-bar-fill {
+        height: 100%;
+        border-radius: 999px;
+        transition: width 0.3s ease;
+      }
       .gaa-edge-badge {
         position: absolute;
         top: 1px;
@@ -3301,20 +3414,48 @@
       popoverEl = document.createElement('div');
       popoverEl.id = 'gemini-aa-popover';
 
+      quotaPopoverEl = document.createElement('div');
+      quotaPopoverEl.id = 'gemini-aa-quota-popover';
+
       const edgeDock = document.createElement('div');
       edgeDock.id = 'gemini-aa-edge-dock';
+
+      // 右侧贴边：双圆环额度进度条（5小时 + 周度，默认当前账号，点击查看全部账号）
+      quota5hRingBtn = document.createElement('button');
+      quota5hRingBtn.type = 'button';
+      quota5hRingBtn.className = 'gaa-ring-btn';
+      quota5hRingBtn.title = '当前账号 5小时额度（点击展开多账号详情）';
+      quota5hRingBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        toggleQuotaPopover();
+      });
+
+      quotaWeekRingBtn = document.createElement('button');
+      quotaWeekRingBtn.type = 'button';
+      quotaWeekRingBtn.className = 'gaa-ring-btn';
+      quotaWeekRingBtn.title = '当前账号 周度额度（点击展开多账号详情）';
+      quotaWeekRingBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        toggleQuotaPopover();
+      });
+
+      const edgeDiv = document.createElement('div');
+      edgeDiv.id = 'gemini-aa-edge-quota-div';
+      edgeDiv.className = 'gaa-edge-divider';
 
       const quickPromptBtn = document.createElement('button');
       quickPromptBtn.type = 'button';
       quickPromptBtn.className = 'gaa-edge-btn prompt-btn';
-      quickPromptBtn.title = '插入自定义提示词（输入框快速双空格也可唤出）';
+      quickPromptBtn.title = '插入自定义提示词（空输入框点击也可自动弹出）';
       quickPromptBtn.appendChild(createSvgIcon('sparkles', 15));
       quickPromptBtn.addEventListener('click', (e) => {
         e.stopPropagation();
         if (popoverOpen) {
           popoverOpen = false;
           popoverEl.classList.remove('open');
+          badgeBtn.classList.remove('active');
         }
+        closeQuotaPopover();
         openPromptPicker(getEditor(), false);
       });
 
@@ -3325,6 +3466,7 @@
       badgeBtn.title = `Gemini 自动助手 v${SCRIPT_VERSION}（点击展开极简设置）`;
       badgeBtn.addEventListener('click', (e) => {
         e.stopPropagation();
+        closeQuotaPopover();
         popoverOpen = !popoverOpen;
         popoverEl.classList.toggle('open', popoverOpen);
         badgeBtn.classList.toggle('active', popoverOpen);
@@ -3333,12 +3475,14 @@
         }
       });
 
-      edgeDock.append(quickPromptBtn, badgeBtn);
+      edgeDock.append(quota5hRingBtn, quotaWeekRingBtn, edgeDiv, quickPromptBtn, badgeBtn);
 
       uiRoot.appendChild(queueDockEl);
       uiRoot.appendChild(popoverEl);
+      uiRoot.appendChild(quotaPopoverEl);
       uiRoot.appendChild(edgeDock);
       document.body.appendChild(uiRoot);
+      renderQuotaRings();
 
       makeDraggable(queueDockEl, 'dock', {
         handleSelector: '.gaa-q-header',
@@ -3764,6 +3908,14 @@
         if (item.key === 'autoTaskModeOnNewChat' && settings.autoTaskModeOnNewChat) {
           taskModeAppliedForSession = false;
         }
+        if (item.key === 'quotaMonitorEnabled') {
+          renderQuotaRings();
+          if (settings.quotaMonitorEnabled) {
+            loadAllQuotaAccounts(false);
+          } else {
+            closeQuotaPopover();
+          }
+        }
         saveSettings();
         renderQueueDock();
         markInjected();
@@ -3846,6 +3998,7 @@
       { label: '自动打开的标签完工自动关', key: 'autoCloseHandledTab' },
       { label: '紧凑窄窗主题', key: 'compactNarrowTheme' },
       { label: '排队新条默认并入上一条', key: 'queueMergeByDefault' },
+      { label: '右侧边栏显示 5h/周 额度圆环', key: 'quotaMonitorEnabled' },
       { label: '启用 vLLM S1+S2 决策引擎', key: 'decisionEnabled' },
       { label: '标签页标题显示状态', key: 'titleStatusEnabled' },
     ];
@@ -5395,6 +5548,483 @@
     });
   }
 
+  // ==================== 模块 9：多账号 5小时/周度额度监控（右侧双圆环进度条） ====================
+  function getUrlAccountIndex() {
+    const m = (location.pathname || '').match(/\/u\/(\d+)/);
+    return m ? m[1] : '0';
+  }
+
+  function formatQuotaCountdown(resetTimeMs) {
+    if (!resetTimeMs) {
+      return '暂无重置时间';
+    }
+    const diff = resetTimeMs - Date.now();
+    if (diff <= 0) {
+      return '即将重置';
+    }
+    const totalMins = Math.floor(diff / 60000);
+    const days = Math.floor(totalMins / (24 * 60));
+    const hours = Math.floor((totalMins % (24 * 60)) / 60);
+    const mins = totalMins % 60;
+    if (days > 0) {
+      return `${days}d ${hours}h 后重置`;
+    }
+    if (hours > 0) {
+      return `${hours}h ${mins}m 后重置`;
+    }
+    return `${Math.max(1, mins)}m 后重置`;
+  }
+
+  function getQuotaColor(percent, isWeekly) {
+    if (typeof percent !== 'number' || Number.isNaN(percent)) {
+      return '#9aa0a6';
+    }
+    if (percent >= 85) return '#f87171';
+    if (percent >= 60) return '#fbbf24';
+    return isWeekly ? '#60a5fa' : '#34d399';
+  }
+
+  function createCircularRingSvg(percent, isWeekly) {
+    const NS = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(NS, 'svg');
+    svg.setAttribute('width', '26');
+    svg.setAttribute('height', '26');
+    svg.setAttribute('viewBox', '0 0 26 26');
+
+    const r = 10.5;
+    const c = 2 * Math.PI * r;
+    const hasVal = typeof percent === 'number' && !Number.isNaN(percent);
+    const clamped = hasVal ? Math.max(0, Math.min(100, Math.round(percent))) : 0;
+    const color = getQuotaColor(hasVal ? clamped : null, isWeekly);
+
+    const track = document.createElementNS(NS, 'circle');
+    track.setAttribute('cx', '13');
+    track.setAttribute('cy', '13');
+    track.setAttribute('r', String(r));
+    track.setAttribute('fill', 'none');
+    track.setAttribute('stroke', 'rgba(255,255,255,0.13)');
+    track.setAttribute('stroke-width', '2.3');
+    svg.appendChild(track);
+
+    if (hasVal) {
+      const arc = document.createElementNS(NS, 'circle');
+      arc.setAttribute('cx', '13');
+      arc.setAttribute('cy', '13');
+      arc.setAttribute('r', String(r));
+      arc.setAttribute('fill', 'none');
+      arc.setAttribute('stroke', color);
+      arc.setAttribute('stroke-width', '2.3');
+      arc.setAttribute('stroke-linecap', 'round');
+      arc.setAttribute('stroke-dasharray', `${c.toFixed(2)} ${c.toFixed(2)}`);
+      arc.setAttribute('stroke-dashoffset', (c * (1 - clamped / 100)).toFixed(2));
+      arc.setAttribute('transform', 'rotate(-90 13 13)');
+      svg.appendChild(arc);
+    }
+
+    const txt = document.createElementNS(NS, 'text');
+    txt.setAttribute('x', '13');
+    txt.setAttribute('y', '13.4');
+    txt.setAttribute('text-anchor', 'middle');
+    txt.setAttribute('dominant-baseline', 'central');
+    txt.setAttribute('fill', hasVal ? '#e8eaed' : '#9aa0a6');
+    txt.setAttribute('font-size', clamped >= 100 ? '7' : '8.5');
+    txt.setAttribute('font-weight', '700');
+    txt.setAttribute('font-family', 'system-ui, -apple-system, sans-serif');
+    txt.textContent = hasVal ? String(clamped) : '--';
+    svg.appendChild(txt);
+
+    return svg;
+  }
+
+  function extractPoolsFromAccount(acc) {
+    const pools = Array.isArray(acc?.pools) ? acc.pools : [];
+    const fiveH = pools.find((p) => /FIVE_HOUR/i.test(p.poolType || '')) || pools[0] || null;
+    const weekly = pools.find((p) => /WEEKLY/i.test(p.poolType || '')) || pools[1] || null;
+    return { fiveH, weekly };
+  }
+
+  async function fetchSingleAccountQuota(accountIndex) {
+    const targetUrl = accountIndex === '0' ? '/usage' : `/u/${accountIndex}/usage`;
+    try {
+      const res = await fetch(targetUrl, { credentials: 'include' });
+      if (!res.ok) {
+        return { error: `HTTP ${res.status}` };
+      }
+      const finalUrl = res.url || '';
+      if (accountIndex !== '0') {
+        const redirMatch = finalUrl.match(/\/u\/(\d+)/);
+        const finalIdx = redirMatch ? redirMatch[1] : '0';
+        if (finalIdx !== accountIndex) {
+          return { notLoggedIn: true };
+        }
+      }
+      const html = await res.text();
+      let email = null;
+      const wizMatch = html.match(/"oPEP7c"\s*:\s*"([^"]+@google[^"]*|[^"]+@gmail\.com|[^"]+@[^"]+)"/i);
+      if (wizMatch && wizMatch[1]) {
+        email = wizMatch[1];
+      } else {
+        const metaMatch =
+          html.match(/og-profile-acct[^>]*content=["']([^"']+)["']/i) ||
+          html.match(/content=["']([^"']+)["'][^>]*og-profile-acct/i);
+        if (metaMatch && metaMatch[1]) {
+          email = metaMatch[1];
+        } else if (accountIndex === getUrlAccountIndex()) {
+          email = document.querySelector('meta[name="og-profile-acct"]')?.content || `Account #${accountIndex}`;
+        } else {
+          email = `Account #${accountIndex}`;
+        }
+      }
+
+      const scriptRegex = /<script[^>]*data-bg3-relay-preload[^>]*>([\s\S]*?)<\/script>/g;
+      let m;
+      const chunkMap = {};
+      while ((m = scriptRegex.exec(html)) !== null) {
+        try {
+          const data = JSON.parse(m[1]);
+          for (const evt of data.events || []) {
+            if (evt.chunk) {
+              chunkMap[evt.id] = (chunkMap[evt.id] || '') + evt.chunk;
+            }
+          }
+        } catch (_) {}
+      }
+      const usageChunk = chunkMap['usage:0'];
+      if (!usageChunk) {
+        return { email, error: '未获取到额度配置' };
+      }
+      const parsed = JSON.parse(usageChunk);
+      const info = parsed[0]?.data?.viewer?.rpcs?.getUsageInfo;
+      if (!info) {
+        return { email, error: '无额度数据' };
+      }
+      const pools = (info.pools || []).map((p) => {
+        const resetDate = p.gxu?.windowRefreshesAt ? new Date(p.gxu.windowRefreshesAt) : null;
+        return {
+          poolType: p.poolType,
+          rawPercent: p.percentageUsed || 0,
+          displayPercent: Math.round((p.percentageUsed || 0) * 100),
+          resetTime: resetDate ? resetDate.getTime() : null,
+        };
+      });
+      return {
+        email,
+        tier: info.subscriptionTier || 'Standard',
+        pools,
+        lastUpdated: Date.now(),
+      };
+    } catch (err) {
+      return { error: err?.message || 'fetch failed' };
+    }
+  }
+
+  function saveQuotaCache() {
+    try {
+      localStorage.setItem(
+        STORAGE_QUOTA_CACHE_KEY,
+        JSON.stringify({ _timestamp: quotaLastFetchAt || Date.now(), data: quotaAccountsData })
+      );
+    } catch (_) {}
+  }
+
+  function loadQuotaCache() {
+    try {
+      const raw = localStorage.getItem(STORAGE_QUOTA_CACHE_KEY);
+      if (!raw) return false;
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.data && typeof parsed.data === 'object') {
+        quotaAccountsData = parsed.data;
+        quotaLastFetchAt = Number(parsed._timestamp) || 0;
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  async function loadAllQuotaAccounts(force = false, currentOnly = false) {
+    if (!settings.quotaMonitorEnabled || quotaFetchInFlight) {
+      return;
+    }
+    const now = Date.now();
+    if (!force && !currentOnly) {
+      loadQuotaCache();
+      if (quotaLastFetchAt > 0 && now - quotaLastFetchAt < QUOTA_CACHE_TTL_MS && Object.keys(quotaAccountsData).length > 0) {
+        renderQuotaRings();
+        if (quotaPopoverOpen) renderQuotaPopover();
+        return;
+      }
+    }
+
+    quotaFetchInFlight = true;
+    if (quotaPopoverOpen) renderQuotaPopover();
+
+    try {
+      const currentIdx = getUrlAccountIndex();
+      const curRes = await fetchSingleAccountQuota(currentIdx);
+      if (!curRes.notLoggedIn && !curRes.error && curRes.pools) {
+        quotaAccountsData[currentIdx] = curRes;
+      }
+
+      if (!currentOnly) {
+        const minScanEnd = Math.max(4, Number(currentIdx) + 2);
+        let consecutiveMisses = 0;
+        const seenEmails = new Set();
+        if (quotaAccountsData[currentIdx]?.email && !quotaAccountsData[currentIdx].email.startsWith('Account #')) {
+          seenEmails.add(quotaAccountsData[currentIdx].email.toLowerCase());
+        }
+
+        for (let i = 0; i < QUOTA_MAX_ACCOUNT_SCAN; i++) {
+          const idxStr = String(i);
+          if (idxStr === currentIdx) {
+            consecutiveMisses = 0;
+            continue;
+          }
+          const res = await fetchSingleAccountQuota(idxStr);
+          if (!res.notLoggedIn && !res.error && res.pools) {
+            const emailKey = res.email && !res.email.startsWith('Account #') ? res.email.toLowerCase() : '';
+            if (emailKey && seenEmails.has(emailKey)) {
+              delete quotaAccountsData[idxStr];
+              consecutiveMisses += 1;
+            } else {
+              if (emailKey) seenEmails.add(emailKey);
+              quotaAccountsData[idxStr] = res;
+              consecutiveMisses = 0;
+            }
+          } else if (res.notLoggedIn) {
+            delete quotaAccountsData[idxStr];
+            consecutiveMisses += 1;
+          }
+          if (i + 1 >= minScanEnd && consecutiveMisses >= 2) {
+            break;
+          }
+        }
+        quotaLastFetchAt = Date.now();
+      }
+      saveQuotaCache();
+    } finally {
+      quotaFetchInFlight = false;
+      renderQuotaRings();
+      if (quotaPopoverOpen) renderQuotaPopover();
+    }
+  }
+
+  function schedulePostReplyQuotaRefresh() {
+    if (!settings.quotaMonitorEnabled) return;
+    if (quotaPostReplyTimer) clearTimeout(quotaPostReplyTimer);
+    quotaPostReplyTimer = window.setTimeout(() => {
+      quotaPostReplyTimer = null;
+      if (!document.hidden) {
+        loadAllQuotaAccounts(true, true);
+      }
+    }, 12000);
+  }
+
+  function renderQuotaRings() {
+    if (!quota5hRingBtn || !quotaWeekRingBtn) {
+      return;
+    }
+    const divEl = document.getElementById('gemini-aa-edge-quota-div');
+    const show = Boolean(settings.quotaMonitorEnabled);
+    quota5hRingBtn.style.display = show ? 'inline-flex' : 'none';
+    quotaWeekRingBtn.style.display = show ? 'inline-flex' : 'none';
+    if (divEl) divEl.style.display = show ? 'block' : 'none';
+    if (!show) return;
+
+    const curIdx = getUrlAccountIndex();
+    const curAcc = quotaAccountsData[curIdx] || Object.values(quotaAccountsData)[0] || null;
+    const { fiveH, weekly } = extractPoolsFromAccount(curAcc);
+
+    const pct5h = fiveH ? fiveH.displayPercent : null;
+    const pctWeek = weekly ? weekly.displayPercent : null;
+
+    quota5hRingBtn.replaceChildren(createCircularRingSvg(pct5h, false));
+    quota5hRingBtn.title = curAcc
+      ? `当前账号 (${curAcc.email}) 5小时额度：${pct5h ?? '--'}%｜${formatQuotaCountdown(fiveH?.resetTime)}（点击查看全部账号）`
+      : '正在获取当前账号 5小时额度（点击查看多账号）';
+
+    quotaWeekRingBtn.replaceChildren(createCircularRingSvg(pctWeek, true));
+    quotaWeekRingBtn.title = curAcc
+      ? `当前账号 (${curAcc.email}) 周度额度：${pctWeek ?? '--'}%｜${formatQuotaCountdown(weekly?.resetTime)}（点击查看全部账号）`
+      : '正在获取当前账号 周度额度（点击查看多账号）';
+  }
+
+  function closeQuotaPopover() {
+    quotaPopoverOpen = false;
+    if (quotaPopoverEl) quotaPopoverEl.classList.remove('open');
+    if (quota5hRingBtn) quota5hRingBtn.classList.remove('active');
+    if (quotaWeekRingBtn) quotaWeekRingBtn.classList.remove('active');
+  }
+
+  function toggleQuotaPopover() {
+    if (!quotaPopoverEl) return;
+    if (popoverOpen && popoverEl) {
+      popoverOpen = false;
+      popoverEl.classList.remove('open');
+      if (badgeBtn) badgeBtn.classList.remove('active');
+    }
+    quotaPopoverOpen = !quotaPopoverOpen;
+    quotaPopoverEl.classList.toggle('open', quotaPopoverOpen);
+    if (quota5hRingBtn) quota5hRingBtn.classList.toggle('active', quotaPopoverOpen);
+    if (quotaWeekRingBtn) quotaWeekRingBtn.classList.toggle('active', quotaPopoverOpen);
+    if (quotaPopoverOpen) {
+      renderQuotaPopover();
+      loadAllQuotaAccounts(false);
+    }
+  }
+
+  function renderQuotaPopover() {
+    if (!quotaPopoverEl || !quotaPopoverOpen) return;
+    quotaPopoverEl.replaceChildren();
+
+    const curIdx = getUrlAccountIndex();
+    const keys = Object.keys(quotaAccountsData).sort((a, b) => {
+      if (a === curIdx) return -1;
+      if (b === curIdx) return 1;
+      return Number(a) - Number(b);
+    });
+
+    const header = document.createElement('div');
+    header.className = 'gaa-section-title';
+    const hLeft = document.createElement('span');
+    hLeft.style.cssText = 'display:inline-flex;align-items:center;gap:5px;color:#e8eaed;font-size:12px;';
+    hLeft.append(createSvgIcon('sparkles', 13), document.createTextNode(`多账号额度（共 ${keys.length} 个）`));
+
+    const hOps = document.createElement('span');
+    hOps.style.cssText = 'display:inline-flex;align-items:center;gap:5px;';
+    const refreshBtn = document.createElement('button');
+    refreshBtn.type = 'button';
+    refreshBtn.className = 'gaa-icon-btn';
+    refreshBtn.textContent = quotaFetchInFlight ? '刷新中…' : '↻ 刷新';
+    refreshBtn.disabled = quotaFetchInFlight;
+    refreshBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      loadAllQuotaAccounts(true);
+    });
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'gaa-icon-btn';
+    closeBtn.textContent = '×';
+    closeBtn.addEventListener('click', closeQuotaPopover);
+    hOps.append(refreshBtn, closeBtn);
+    header.append(hLeft, hOps);
+    quotaPopoverEl.appendChild(header);
+
+    if (keys.length === 0) {
+      const empty = document.createElement('div');
+      empty.style.cssText = 'padding:18px 8px;text-align:center;color:#9aa0a6;font-size:11px;';
+      empty.textContent = quotaFetchInFlight ? '正在探测所有已登录 Google 账号额度…' : '暂未读取到额度数据，请点击右上角刷新。';
+      quotaPopoverEl.appendChild(empty);
+      return;
+    }
+
+    for (const idx of keys) {
+      const acc = quotaAccountsData[idx];
+      const isCur = idx === curIdx;
+      const { fiveH, weekly } = extractPoolsFromAccount(acc);
+
+      const card = document.createElement('div');
+      card.className = `gaa-q-card ${isCur ? 'current' : ''}`;
+
+      const head = document.createElement('div');
+      head.className = 'gaa-q-card-head';
+      const emailSpan = document.createElement('span');
+      emailSpan.className = 'gaa-q-email';
+      emailSpan.textContent = acc.email || `Account #${idx}`;
+      emailSpan.title = `${acc.email || ''} (/u/${idx})`;
+
+      const rightTags = document.createElement('span');
+      rightTags.style.cssText = 'display:inline-flex;align-items:center;gap:4px;flex-shrink:0;';
+      const idxTag = document.createElement('span');
+      idxTag.className = 'gaa-pp-tag';
+      idxTag.textContent = isCur ? `当前 · u/${idx}` : `u/${idx}`;
+      rightTags.appendChild(idxTag);
+
+      if (!isCur) {
+        const openLink = document.createElement('a');
+        openLink.href = `/u/${idx}/app`;
+        openLink.target = '_blank';
+        openLink.rel = 'noopener noreferrer';
+        openLink.className = 'gaa-icon-btn';
+        openLink.style.cssText = 'text-decoration:none;';
+        openLink.textContent = '↗';
+        openLink.title = `在新标签页打开 ${acc.email || `u/${idx}`}`;
+        rightTags.appendChild(openLink);
+      }
+
+      head.append(emailSpan, rightTags);
+      card.appendChild(head);
+
+      const mkBar = (label, pool, isWeekly) => {
+        const row = document.createElement('div');
+        row.className = 'gaa-q-bar-row';
+        const pct = pool ? pool.displayPercent : null;
+        const color = getQuotaColor(pct, isWeekly);
+        const meta = document.createElement('div');
+        meta.className = 'gaa-q-bar-meta';
+        const left = document.createElement('span');
+        left.textContent = `${label}：${pct !== null ? `${pct}%` : '--'}`;
+        left.style.color = color;
+        left.style.fontWeight = '600';
+        const right = document.createElement('span');
+        right.textContent = formatQuotaCountdown(pool?.resetTime);
+        right.style.color = '#9aa0a6';
+        right.style.fontSize = '10px';
+        meta.append(left, right);
+
+        const track = document.createElement('div');
+        track.className = 'gaa-q-bar-track';
+        const fill = document.createElement('div');
+        fill.className = 'gaa-q-bar-fill';
+        fill.style.width = `${pct !== null ? Math.max(2, Math.min(100, pct)) : 0}%`;
+        fill.style.background = color;
+        track.appendChild(fill);
+
+        row.append(meta, track);
+        return row;
+      };
+
+      card.append(mkBar('5小时窗口', fiveH, false), mkBar('周度额度', weekly, true));
+      quotaPopoverEl.appendChild(card);
+    }
+
+    const foot = document.createElement('div');
+    foot.style.cssText = 'font-size:10px;color:#9aa0a6;display:flex;justify-content:space-between;margin-top:4px;';
+    const updTime = quotaLastFetchAt
+      ? new Date(quotaLastFetchAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      : '--:--';
+    const fLeft = document.createElement('span');
+    fLeft.textContent = `上次更新 ${updTime}`;
+    const fRight = document.createElement('span');
+    fRight.textContent = '跨标签共享缓存 · 前台 3min 刷新';
+    foot.append(fLeft, fRight);
+    quotaPopoverEl.appendChild(foot);
+  }
+
+  function initQuotaMonitor() {
+    loadQuotaCache();
+    if (settings.quotaMonitorEnabled) {
+      window.setTimeout(() => loadAllQuotaAccounts(false), 800);
+    }
+    window.setInterval(() => {
+      if (settings.quotaMonitorEnabled && !document.hidden) {
+        loadAllQuotaAccounts(false);
+      }
+    }, QUOTA_AUTO_REFRESH_MS);
+    window.setInterval(() => {
+      if (settings.quotaMonitorEnabled && !document.hidden) {
+        renderQuotaRings();
+        if (quotaPopoverOpen) renderQuotaPopover();
+      }
+    }, 60 * 1000);
+    window.addEventListener('storage', (e) => {
+      if (e.key === STORAGE_QUOTA_CACHE_KEY && e.newValue) {
+        loadQuotaCache();
+        renderQuotaRings();
+        if (quotaPopoverOpen) renderQuotaPopover();
+      }
+    });
+  }
+
   function scan() {
     scanScheduled = false;
     onRouteChange();
@@ -5447,6 +6077,7 @@
   }
 
   // ==================== 启动入口 ====================
+  initQuotaMonitor();
   loadCustomPrompts();
   loadQueueForCurrentChat();
   installRouteWatcher();
@@ -5502,6 +6133,15 @@
       popoverOpen = false;
       popoverEl.classList.remove('open');
       badgeBtn.classList.remove('active');
+    }
+    if (
+      quotaPopoverOpen &&
+      quotaPopoverEl &&
+      !quotaPopoverEl.contains(e.target) &&
+      !(quota5hRingBtn && quota5hRingBtn.contains(e.target)) &&
+      !(quotaWeekRingBtn && quotaWeekRingBtn.contains(e.target))
+    ) {
+      closeQuotaPopover();
     }
     if (
       promptPickerOpen &&
