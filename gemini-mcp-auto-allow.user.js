@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini MCP & Task Auto Always Allow (+ Prompt Queue & Multi-Tab)
 // @namespace    https://github.com/myh333777/gemini-auto-allow-userscript
-// @version      3.9.1
+// @version      3.9.2
 // @description  自动放行 Gemini 工具/任务权限审批卡片；S1 决策判断后统一交由 S2（vllm-sr/auto）生成贴合上下文的精准回复（告别盲发「继续」）；新增 1.2s 生成态防闪烁滞回与 120ms 扫描节流；修复侧边栏劫持发送按钮；空输入框点击弹出提示词菜单；侧边栏【⚡运行 / ✅完成 / ⏳审批 / 🙋待选 / 📋排队】状态；右侧贴边极简双钮；新对话默认切「任务」模式。
 // @author       myh333777
 // @match        https://gemini.google.com/*
@@ -19,7 +19,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '3.9.1';
+  const SCRIPT_VERSION = '3.9.2';
   const STORAGE_SETTINGS_KEY = 'gemini_aa_settings_v3';
   const STORAGE_QUEUE_PREFIX = 'gemini_aa_queue_v3:';
   const STORAGE_OPENED_FLAGS_KEY = 'gemini_aa_opened_flags_v3';
@@ -556,6 +556,10 @@
     const chatArea =
       document.querySelector('chat-window') || document.querySelector('.conversation-container');
     if (chatArea) {
+      // 子代理（Subagent）后台运行识别：即使主回复气泡已结束、底部显示麦克风，只要有子代理仍在跑即视为运行中
+      if (getRunningSubagentsInfo().running) {
+        return true;
+      }
       const taskSpinners = chatArea.querySelectorAll(
         'spark-task-progress [aria-busy="true"], remy-goal-status-badge gem-icon.in-progress, remy-goal-status-badge gem-icon.spinning, [data-test-id*="task-running"], [data-test-id*="in-progress"]'
       );
@@ -591,6 +595,41 @@
       }
     }
     return false;
+  }
+
+  // 识别任务模式后台委托运行中的 Subagents（<remy-subagents-status-row> + <thinking-dots-animation>）
+  function getRunningSubagentsInfo() {
+    const SIDENAV_ANCESTOR =
+      'bard-sidenav, side-navigation-content, conversations-list, gem-nav-list-item, [data-test-id="conversation"]';
+    const chatArea =
+      document.querySelector('chat-window') || document.querySelector('.conversation-container');
+    if (!chatArea) {
+      return { running: false, summary: '' };
+    }
+    const rows = chatArea.querySelectorAll('remy-subagents-status-row, .subagents-status-row');
+    for (const row of rows) {
+      if (row.closest('#gemini-aa-root') || row.closest(SIDENAV_ANCESTOR) || !isElementVisible(row)) {
+        continue;
+      }
+      const txt = normalizeText(row);
+      const hasDots = Boolean(
+        row.querySelector('thinking-dots-animation, .thinking-dots-animation') &&
+          isElementVisible(row.querySelector('thinking-dots-animation, .thinking-dots-animation'))
+      );
+      const isExplicitlyDone =
+        /\b(?:0\s+of\s+\d+\s+subagents?\s+running|all\s+subagents?\s+(?:completed|done|finished))\b|全部完成|均已完成/i.test(
+          txt
+        );
+      const isTextRunning =
+        !isExplicitlyDone && /\b(?:subagents?\s+running|running|in\s+progress)\b|正在运行|运行中|执行中/i.test(txt);
+      if (hasDots || isTextRunning) {
+        const mEn = txt.match(/(\d+)\s+of\s+(\d+)/i);
+        const mZh = txt.match(/(\d+)\s*[/／]\s*(\d+)/);
+        const summary = mEn ? `${mEn[1]}/${mEn[2]}` : mZh ? `${mZh[1]}/${mZh[2]}` : '';
+        return { running: true, summary, text: txt };
+      }
+    }
+    return { running: false, summary: '' };
   }
 
   function isCurrentConversationTaskRunning() {
@@ -1876,7 +1915,10 @@
 
   function cleanTitle(raw) {
     return (raw || 'Gemini')
-      .replace(/^(?:\[|【)(?:⏳审批|🙋待选择|🙋待选|⚡运行|✅完成|📋排队\d+|⏸暂停\d+)(?:\]|】)\s*/, '')
+      .replace(
+        /^(?:\[|【)(?:⏳审批|🙋待选择|🙋待选|⚡运行|🤖子代理[^\】\]]*|✅完成|📋排队\d+|⏸暂停\d+)(?:\]|】)\s*/,
+        ''
+      )
       .trim();
   }
 
@@ -1909,7 +1951,8 @@
     } else if (queue.length > 0) {
       prefix = `【📋排队${queue.length}】`;
     } else if (state === 'generating') {
-      prefix = '【⚡运行】';
+      const sub = getRunningSubagentsInfo();
+      prefix = sub.running ? `【🤖子代理${sub.summary || '运行'}】` : '【⚡运行】';
     } else if (hasCompletedReply) {
       prefix = '【✅完成】';
     }
