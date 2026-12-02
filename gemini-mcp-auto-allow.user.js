@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini MCP & Task Auto Always Allow (+ Prompt Queue & Multi-Tab)
 // @namespace    https://github.com/myh333777/gemini-auto-allow-userscript
-// @version      4.0.0
+// @version      4.0.1
 // @description  全能 Gemini 网页版增强助手：融合多账号 5小时/周度额度监控（右侧贴边双圆环进度条 + 点开看全部已登录账号 + 跨标签共享缓存智能刷新）；后台 Subagent 运行态精准识别（【🤖子代理N/M】）；S1 决策 + S2（vllm-sr/auto）精准代答；自动放行权限审批；空输入框点击弹出提示词菜单与词库管理；新对话默认切「任务」模式；回车消息排队与多标签总览。
 // @author       myh333777
 // @match        https://gemini.google.com/*
@@ -19,7 +19,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '4.0.0';
+  const SCRIPT_VERSION = '4.0.1';
   const STORAGE_SETTINGS_KEY = 'gemini_aa_settings_v3';
   const STORAGE_QUEUE_PREFIX = 'gemini_aa_queue_v3:';
   const STORAGE_OPENED_FLAGS_KEY = 'gemini_aa_opened_flags_v3';
@@ -2508,6 +2508,19 @@
         margin: 2px 4px;
         background: rgba(255,255,255,0.1);
       }
+      .gaa-edge-grip {
+        height: 10px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        cursor: ns-resize;
+        color: rgba(255,255,255,0.28);
+        font-size: 9px;
+        letter-spacing: 1px;
+        user-select: none;
+        touch-action: none;
+      }
+      .gaa-edge-grip:hover { color: rgba(138, 180, 248, 0.85); }
       .gaa-ring-btn {
         position: relative;
         width: 30px;
@@ -3420,6 +3433,12 @@
       const edgeDock = document.createElement('div');
       edgeDock.id = 'gemini-aa-edge-dock';
 
+      // 顶部极简抓手：支持沿右侧边缘自由上下拖动并记忆高度
+      const edgeGrip = document.createElement('div');
+      edgeGrip.className = 'gaa-edge-grip';
+      edgeGrip.textContent = '•••';
+      edgeGrip.title = '按住上下拖动右侧边栏位置';
+
       // 右侧贴边：双圆环额度进度条（5小时 + 周度，默认当前账号，点击查看全部账号）
       quota5hRingBtn = document.createElement('button');
       quota5hRingBtn.type = 'button';
@@ -3475,13 +3494,14 @@
         }
       });
 
-      edgeDock.append(quota5hRingBtn, quotaWeekRingBtn, edgeDiv, quickPromptBtn, badgeBtn);
+      edgeDock.append(edgeGrip, quota5hRingBtn, quotaWeekRingBtn, edgeDiv, quickPromptBtn, badgeBtn);
 
       uiRoot.appendChild(queueDockEl);
       uiRoot.appendChild(popoverEl);
       uiRoot.appendChild(quotaPopoverEl);
       uiRoot.appendChild(edgeDock);
       document.body.appendChild(uiRoot);
+      makeEdgeDockVerticallyDraggable(edgeDock);
       renderQuotaRings();
 
       makeDraggable(queueDockEl, 'dock', {
@@ -5636,11 +5656,100 @@
     return svg;
   }
 
+  function applyEdgeDockY(edgeDock) {
+    if (!edgeDock) return;
+    const pos = loadUiPositions().edgeDockY;
+    if (pos && typeof pos.top === 'number') {
+      const h = edgeDock.offsetHeight || 160;
+      const clamped = Math.max(40, Math.min(window.innerHeight - h - 40, pos.top));
+      edgeDock.style.top = `${Math.round(clamped)}px`;
+      edgeDock.style.transform = 'none';
+    }
+  }
+
+  function makeEdgeDockVerticallyDraggable(edgeDock) {
+    let startY = 0;
+    let origTop = 0;
+    let dragging = false;
+    let moved = false;
+
+    edgeDock.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      const r = edgeDock.getBoundingClientRect();
+      startY = e.clientY;
+      origTop = r.top;
+      dragging = true;
+      moved = false;
+      try {
+        edgeDock.setPointerCapture(e.pointerId);
+      } catch (_) {}
+    });
+
+    edgeDock.addEventListener('pointermove', (e) => {
+      if (!dragging) return;
+      const dy = e.clientY - startY;
+      if (!moved && Math.abs(dy) < 5) return;
+      moved = true;
+      const h = edgeDock.offsetHeight || 160;
+      const top = Math.max(40, Math.min(window.innerHeight - h - 40, origTop + dy));
+      edgeDock.style.top = `${Math.round(top)}px`;
+      edgeDock.style.transform = 'none';
+    });
+
+    const finish = (e) => {
+      if (!dragging) return;
+      dragging = false;
+      try {
+        edgeDock.releasePointerCapture(e.pointerId);
+      } catch (_) {}
+      if (moved) {
+        const r = edgeDock.getBoundingClientRect();
+        saveUiPosition('edgeDockY', { top: Math.round(r.top) });
+        // 防止松手时误触按钮 click
+        const blockClick = (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+        };
+        edgeDock.addEventListener('click', blockClick, { capture: true, once: true });
+        window.setTimeout(() => {
+          edgeDock.removeEventListener('click', blockClick, { capture: true });
+        }, 120);
+      }
+    };
+    edgeDock.addEventListener('pointerup', finish);
+    edgeDock.addEventListener('pointercancel', finish);
+    applyEdgeDockY(edgeDock);
+  }
+
   function extractPoolsFromAccount(acc) {
     const pools = Array.isArray(acc?.pools) ? acc.pools : [];
     const fiveH = pools.find((p) => /FIVE_HOUR/i.test(p.poolType || '')) || pools[0] || null;
     const weekly = pools.find((p) => /WEEKLY/i.test(p.poolType || '')) || pools[1] || null;
     return { fiveH, weekly };
+  }
+
+  function findUsageInfoRecursive(node) {
+    if (!node || typeof node !== 'object') {
+      return null;
+    }
+    if (node.getUsageInfo && Array.isArray(node.getUsageInfo.pools)) {
+      return node.getUsageInfo;
+    }
+    if (Array.isArray(node.pools) && node.pools.some((p) => p && typeof p.percentageUsed === 'number')) {
+      return node;
+    }
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        const found = findUsageInfoRecursive(item);
+        if (found) return found;
+      }
+      return null;
+    }
+    for (const k of Object.keys(node)) {
+      const found = findUsageInfoRecursive(node[k]);
+      if (found) return found;
+    }
+    return null;
   }
 
   async function fetchSingleAccountQuota(accountIndex) {
@@ -5689,12 +5798,13 @@
           }
         } catch (_) {}
       }
-      const usageChunk = chunkMap['usage:0'];
-      if (!usageChunk) {
-        return { email, error: '未获取到额度配置' };
+      let info = null;
+      for (const ck of Object.values(chunkMap)) {
+        try {
+          info = findUsageInfoRecursive(JSON.parse(ck));
+          if (info) break;
+        } catch (_) {}
       }
-      const parsed = JSON.parse(usageChunk);
-      const info = parsed[0]?.data?.viewer?.rpcs?.getUsageInfo;
       if (!info) {
         return { email, error: '无额度数据' };
       }
@@ -5760,42 +5870,51 @@
 
     try {
       const currentIdx = getUrlAccountIndex();
-      const curRes = await fetchSingleAccountQuota(currentIdx);
-      if (!curRes.notLoggedIn && !curRes.error && curRes.pools) {
-        quotaAccountsData[currentIdx] = curRes;
-      }
-
-      if (!currentOnly) {
-        const minScanEnd = Math.max(4, Number(currentIdx) + 2);
-        let consecutiveMisses = 0;
-        const seenEmails = new Set();
-        if (quotaAccountsData[currentIdx]?.email && !quotaAccountsData[currentIdx].email.startsWith('Account #')) {
-          seenEmails.add(quotaAccountsData[currentIdx].email.toLowerCase());
+      if (currentOnly) {
+        const curRes = await fetchSingleAccountQuota(currentIdx);
+        if (!curRes.notLoggedIn && !curRes.error && curRes.pools) {
+          quotaAccountsData[currentIdx] = curRes;
         }
-
-        for (let i = 0; i < QUOTA_MAX_ACCOUNT_SCAN; i++) {
-          const idxStr = String(i);
-          if (idxStr === currentIdx) {
-            consecutiveMisses = 0;
-            continue;
-          }
-          const res = await fetchSingleAccountQuota(idxStr);
+      } else {
+        // 第一批并行拉取 /u/0 ~ /u/4（以及当前号），1-2秒即可完整出结果；若高编号仍在线再继续探测至 /u/9
+        const firstBatchEnd = Math.max(5, Number(currentIdx) + 1);
+        const firstIndices = [];
+        for (let i = 0; i < Math.min(QUOTA_MAX_ACCOUNT_SCAN, firstBatchEnd); i++) {
+          firstIndices.push(String(i));
+        }
+        const firstResults = await Promise.all(
+          firstIndices.map(async (idxStr) => ({ idxStr, res: await fetchSingleAccountQuota(idxStr) }))
+        );
+        const seenEmails = new Set();
+        let lastHitIdx = -1;
+        const applyResult = (idxStr, res) => {
           if (!res.notLoggedIn && !res.error && res.pools) {
             const emailKey = res.email && !res.email.startsWith('Account #') ? res.email.toLowerCase() : '';
             if (emailKey && seenEmails.has(emailKey)) {
               delete quotaAccountsData[idxStr];
-              consecutiveMisses += 1;
-            } else {
-              if (emailKey) seenEmails.add(emailKey);
-              quotaAccountsData[idxStr] = res;
-              consecutiveMisses = 0;
+              return false;
             }
-          } else if (res.notLoggedIn) {
-            delete quotaAccountsData[idxStr];
-            consecutiveMisses += 1;
+            if (emailKey) seenEmails.add(emailKey);
+            quotaAccountsData[idxStr] = res;
+            lastHitIdx = Math.max(lastHitIdx, Number(idxStr));
+            return true;
           }
-          if (i + 1 >= minScanEnd && consecutiveMisses >= 2) {
-            break;
+          if (res.notLoggedIn) {
+            delete quotaAccountsData[idxStr];
+          }
+          return false;
+        };
+        for (const { idxStr, res } of firstResults) {
+          applyResult(idxStr, res);
+        }
+        // 若第一批末尾仍有登录账号，继续顺延探测直到连续 2 个未登录
+        if (lastHitIdx >= firstIndices.length - 1) {
+          let misses = 0;
+          for (let i = firstIndices.length; i < QUOTA_MAX_ACCOUNT_SCAN; i++) {
+            const idxStr = String(i);
+            const ok = applyResult(idxStr, await fetchSingleAccountQuota(idxStr));
+            misses = ok ? 0 : misses + 1;
+            if (misses >= 2) break;
           }
         }
         quotaLastFetchAt = Date.now();
@@ -6156,6 +6275,7 @@
   window.addEventListener('resize', () => {
     positionQueueDock();
     positionPromptPicker();
+    applyEdgeDockY(document.getElementById('gemini-aa-edge-dock'));
   });
 
   const observer = new MutationObserver((mutations) => {
