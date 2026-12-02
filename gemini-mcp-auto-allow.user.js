@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini MCP & Task Auto Always Allow (+ Prompt Queue & Multi-Tab)
 // @namespace    https://github.com/myh333777/gemini-auto-allow-userscript
-// @version      4.0.1
+// @version      4.0.2
 // @description  全能 Gemini 网页版增强助手：融合多账号 5小时/周度额度监控（右侧贴边双圆环进度条 + 点开看全部已登录账号 + 跨标签共享缓存智能刷新）；后台 Subagent 运行态精准识别（【🤖子代理N/M】）；S1 决策 + S2（vllm-sr/auto）精准代答；自动放行权限审批；空输入框点击弹出提示词菜单与词库管理；新对话默认切「任务」模式；回车消息排队与多标签总览。
 // @author       myh333777
 // @match        https://gemini.google.com/*
@@ -19,7 +19,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '4.0.1';
+  const SCRIPT_VERSION = '4.0.2';
   const STORAGE_SETTINGS_KEY = 'gemini_aa_settings_v3';
   const STORAGE_QUEUE_PREFIX = 'gemini_aa_queue_v3:';
   const STORAGE_OPENED_FLAGS_KEY = 'gemini_aa_opened_flags_v3';
@@ -59,8 +59,8 @@
   const DEFAULT_TRIAL_VLLM_KEY = 'sk-vsr-st6mspw5AtlK7h6RZkPB4qBPAmf3VUY3fOahOgTPSqI';
   const GENERATING_HYSTERESIS_MS = 1200; // 工具调用间隙停止按钮短暂消失时不立刻翻空闲，消除界面/标题闪烁
   const SCAN_THROTTLE_MS = 120; // DOM 变动扫描节流，避免高频重绘抖动
-  const QUOTA_CACHE_TTL_MS = 2 * 60 * 1000; // 多标签共享额度缓存 2 分钟
-  const QUOTA_AUTO_REFRESH_MS = 3 * 60 * 1000; // 前台标签每 3 分钟自动检查刷新
+  const QUOTA_CACHE_TTL_MS = 3 * 60 * 1000; // 多标签共享额度缓存 3 分钟（防滥用限频）
+  const QUOTA_AUTO_REFRESH_MS = 3 * 60 * 1000; // 前台标签每 3 分钟仅刷新当前账号
   const QUOTA_MAX_ACCOUNT_SCAN = 10; // 动态探测 /u/0 ~ /u/9（连续 2 个未登录自动早停）
   // ================================================
 
@@ -3931,7 +3931,7 @@
         if (item.key === 'quotaMonitorEnabled') {
           renderQuotaRings();
           if (settings.quotaMonitorEnabled) {
-            loadAllQuotaAccounts(false);
+            loadAllQuotaAccounts(false, true);
           } else {
             closeQuotaPopover();
           }
@@ -5851,14 +5851,21 @@
     return false;
   }
 
-  async function loadAllQuotaAccounts(force = false, currentOnly = false) {
+  async function loadAllQuotaAccounts(force = false, currentOnly = true) {
     if (!settings.quotaMonitorEnabled || quotaFetchInFlight) {
       return;
     }
     const now = Date.now();
-    if (!force && !currentOnly) {
-      loadQuotaCache();
-      if (quotaLastFetchAt > 0 && now - quotaLastFetchAt < QUOTA_CACHE_TTL_MS && Object.keys(quotaAccountsData).length > 0) {
+    const currentIdx = getUrlAccountIndex();
+    loadQuotaCache();
+    if (!force) {
+      const curCachedAt = Number(quotaAccountsData[currentIdx]?.lastUpdated) || 0;
+      if (currentOnly && curCachedAt > 0 && now - curCachedAt < QUOTA_CACHE_TTL_MS) {
+        renderQuotaRings();
+        if (quotaPopoverOpen) renderQuotaPopover();
+        return;
+      }
+      if (!currentOnly && quotaLastFetchAt > 0 && now - quotaLastFetchAt < QUOTA_CACHE_TTL_MS && Object.keys(quotaAccountsData).length > 1) {
         renderQuotaRings();
         if (quotaPopoverOpen) renderQuotaPopover();
         return;
@@ -5869,11 +5876,11 @@
     if (quotaPopoverOpen) renderQuotaPopover();
 
     try {
-      const currentIdx = getUrlAccountIndex();
       if (currentOnly) {
         const curRes = await fetchSingleAccountQuota(currentIdx);
         if (!curRes.notLoggedIn && !curRes.error && curRes.pools) {
           quotaAccountsData[currentIdx] = curRes;
+          quotaLastFetchAt = Date.now();
         }
       } else {
         // 第一批并行拉取 /u/0 ~ /u/4（以及当前号），1-2秒即可完整出结果；若高编号仍在线再继续探测至 /u/9
@@ -5933,7 +5940,8 @@
     quotaPostReplyTimer = window.setTimeout(() => {
       quotaPostReplyTimer = null;
       if (!document.hidden) {
-        loadAllQuotaAccounts(true, true);
+        // 严格遵守 3 分钟限频：仅在当前账号缓存超过 3 分钟时才刷新
+        loadAllQuotaAccounts(false, true);
       }
     }, 12000);
   }
@@ -5987,7 +5995,7 @@
     if (quotaWeekRingBtn) quotaWeekRingBtn.classList.toggle('active', quotaPopoverOpen);
     if (quotaPopoverOpen) {
       renderQuotaPopover();
-      loadAllQuotaAccounts(false);
+      loadAllQuotaAccounts(false, true);
     }
   }
 
@@ -6013,25 +6021,36 @@
     const refreshBtn = document.createElement('button');
     refreshBtn.type = 'button';
     refreshBtn.className = 'gaa-icon-btn';
-    refreshBtn.textContent = quotaFetchInFlight ? '刷新中…' : '↻ 刷新';
+    refreshBtn.textContent = quotaFetchInFlight ? '刷新中…' : '↻ 当前';
+    refreshBtn.title = '仅刷新当前账号额度';
     refreshBtn.disabled = quotaFetchInFlight;
     refreshBtn.addEventListener('click', (e) => {
       e.stopPropagation();
-      loadAllQuotaAccounts(true);
+      loadAllQuotaAccounts(true, true);
+    });
+    const scanAllBtn = document.createElement('button');
+    scanAllBtn.type = 'button';
+    scanAllBtn.className = 'gaa-icon-btn';
+    scanAllBtn.textContent = quotaFetchInFlight ? '…' : '查其他';
+    scanAllBtn.title = '手动探测并刷新其他已登录账号（平时不自动请求）';
+    scanAllBtn.disabled = quotaFetchInFlight;
+    scanAllBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      loadAllQuotaAccounts(true, false);
     });
     const closeBtn = document.createElement('button');
     closeBtn.type = 'button';
     closeBtn.className = 'gaa-icon-btn';
     closeBtn.textContent = '×';
     closeBtn.addEventListener('click', closeQuotaPopover);
-    hOps.append(refreshBtn, closeBtn);
+    hOps.append(refreshBtn, scanAllBtn, closeBtn);
     header.append(hLeft, hOps);
     quotaPopoverEl.appendChild(header);
 
     if (keys.length === 0) {
       const empty = document.createElement('div');
       empty.style.cssText = 'padding:18px 8px;text-align:center;color:#9aa0a6;font-size:11px;';
-      empty.textContent = quotaFetchInFlight ? '正在探测所有已登录 Google 账号额度…' : '暂未读取到额度数据，请点击右上角刷新。';
+      empty.textContent = quotaFetchInFlight ? '正在获取当前账号额度…' : '暂未读取到当前账号额度，请点击右上角「当前」刷新。';
       quotaPopoverEl.appendChild(empty);
       return;
     }
@@ -6106,15 +6125,34 @@
       quotaPopoverEl.appendChild(card);
     }
 
+    if (keys.length <= 1) {
+      const hintRow = document.createElement('div');
+      hintRow.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;margin-top:4px;border-radius:8px;background:rgba(255,255,255,0.03);border:1px dashed rgba(255,255,255,0.1);font-size:10px;color:#9aa0a6;';
+      const hintTxt = document.createElement('span');
+      hintTxt.textContent = '防滥用：默认仅刷新当前账号';
+      const hintBtn = document.createElement('button');
+      hintBtn.type = 'button';
+      hintBtn.className = 'gaa-icon-btn';
+      hintBtn.textContent = quotaFetchInFlight ? '查询中…' : '查询其他账号';
+      hintBtn.disabled = quotaFetchInFlight;
+      hintBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        loadAllQuotaAccounts(true, false);
+      });
+      hintRow.append(hintTxt, hintBtn);
+      quotaPopoverEl.appendChild(hintRow);
+    }
+
     const foot = document.createElement('div');
     foot.style.cssText = 'font-size:10px;color:#9aa0a6;display:flex;justify-content:space-between;margin-top:4px;';
-    const updTime = quotaLastFetchAt
-      ? new Date(quotaLastFetchAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    const curUpdTs = Number(quotaAccountsData[curIdx]?.lastUpdated) || quotaLastFetchAt;
+    const updTime = curUpdTs
+      ? new Date(curUpdTs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
       : '--:--';
     const fLeft = document.createElement('span');
     fLeft.textContent = `上次更新 ${updTime}`;
     const fRight = document.createElement('span');
-    fRight.textContent = '跨标签共享缓存 · 前台 3min 刷新';
+    fRight.textContent = '仅当前号 · 3分钟/次 · 跨标签共享';
     foot.append(fLeft, fRight);
     quotaPopoverEl.appendChild(foot);
   }
@@ -6122,11 +6160,11 @@
   function initQuotaMonitor() {
     loadQuotaCache();
     if (settings.quotaMonitorEnabled) {
-      window.setTimeout(() => loadAllQuotaAccounts(false), 800);
+      window.setTimeout(() => loadAllQuotaAccounts(false, true), 800);
     }
     window.setInterval(() => {
       if (settings.quotaMonitorEnabled && !document.hidden) {
-        loadAllQuotaAccounts(false);
+        loadAllQuotaAccounts(false, true);
       }
     }, QUOTA_AUTO_REFRESH_MS);
     window.setInterval(() => {
