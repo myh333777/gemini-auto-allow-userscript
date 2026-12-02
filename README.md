@@ -5,16 +5,21 @@
 </p>
 
 <p align="center">
-  <a href="https://raw.githubusercontent.com/myh333777/gemini-auto-allow-userscript/main/gemini-mcp-auto-allow.user.js"><img src="https://img.shields.io/badge/%E4%B8%80%E9%94%AE%E5%AE%89%E8%A3%85_Userscript-v3.7.1-2B5B84?style=for-the-badge&amp;logo=tampermonkey&amp;logoColor=white" alt="一键安装 Userscript v3.7.1"></a>
+  <a href="https://raw.githubusercontent.com/myh333777/gemini-auto-allow-userscript/main/gemini-mcp-auto-allow.user.js"><img src="https://img.shields.io/badge/%E4%B8%80%E9%94%AE%E5%AE%89%E8%A3%85_Userscript-v3.8.0-2B5B84?style=for-the-badge&amp;logo=tampermonkey&amp;logoColor=white" alt="一键安装 Userscript v3.8.0"></a>
 </p>
 
 <p align="center">
-  <a href="https://raw.githubusercontent.com/myh333777/gemini-auto-allow-userscript/main/gemini-mcp-auto-allow.user.js"><img src="https://img.shields.io/badge/Version-v3.7.1-3776AB?style=flat-square" alt="Version v3.7.1"></a>
+  <a href="https://raw.githubusercontent.com/myh333777/gemini-auto-allow-userscript/main/gemini-mcp-auto-allow.user.js"><img src="https://img.shields.io/badge/Version-v3.8.0-3776AB?style=flat-square" alt="Version v3.8.0"></a>
   <img src="https://img.shields.io/badge/Target-gemini.google.com-4B5563?style=flat-square" alt="Target gemini.google.com">
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-22C55E?style=flat-square" alt="License: MIT"></a>
 </p>
 
-## 核心功能（v3.7.1）
+## 核心功能（v3.8.0）
+
+- **v3.8.0 重点修复与体验优化**：
+  - **修复排队消息滞留输入框不发送**：严格限定 `getSendButton()` 仅从底部主输入区匹配（`aria-label="发送"` / `arrow_upward`），彻底杜绝左侧边栏历史对话标题含“发送”时误点侧边栏菜单的 Bug。
+  - **零干扰提示词唤出（替代双空格）**：取消双空格触发以免影响中文输入法；改为**输入框为空时点击即自动弹出提示词菜单（不抢焦点）**，开始打字立即自动收起，已有文字时不打扰。
+  - **侧边栏标签页 `【】` 状态优化**：新增 `【✅完成】` 状态，清晰区分 `【⚡运行】`、`【✅完成】`、`【⏳审批】`、`【🙋待选】`、`【📋排队N】`、`【⏸暂停N】`。
 
 - **v3.7.0 重点升级**：
   - **彻底隔离用户输入防误判**：在输入框打字（如输入「继续」「允许」等词）期间自动抑制自动续跑与滞留审批补发，并过滤输入框自身 DOM 变动，不再误判乱跳。

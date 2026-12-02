@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Gemini MCP & Task Auto Always Allow (+ Prompt Queue & Multi-Tab)
 // @namespace    https://github.com/myh333777/gemini-auto-allow-userscript
-// @version      3.7.1
-// @description  自动放行 Gemini 工具/任务权限审批卡片；右侧贴边极简双钮（一键插入提示词 + 抽屉控制台）不挡正文；内置 vLLM S1+S2 试用 Key 开箱即用并支持一键替换 Key；彻底隔离用户输入防止打「继续」误判；双空格唤出自定义提示词菜单与词库管理；新对话默认切换「任务」模式；支持回车消息排队与多标签总览。
+// @version      3.8.0
+// @description  自动放行 Gemini 工具/任务权限审批卡片；修复侧边栏会话标题含“发送”劫持排队发送按钮；空输入框点击自动弹出提示词菜单（不抢焦点、输入即收起、零干扰中文输入法）；侧边栏标签页【⚡运行 / ✅完成 / ⏳审批 / 🙋待选 / 📋排队】状态清晰区分；右侧贴边极简双钮；内置 vLLM S1+S2 试用 Key 与一键替换；新对话默认切「任务」模式。
 // @author       myh333777
 // @match        https://gemini.google.com/*
 // @homepageURL  https://github.com/myh333777/gemini-auto-allow-userscript
@@ -19,7 +19,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '3.7.1';
+  const SCRIPT_VERSION = '3.8.0';
   const STORAGE_SETTINGS_KEY = 'gemini_aa_settings_v3';
   const STORAGE_QUEUE_PREFIX = 'gemini_aa_queue_v3:';
   const STORAGE_OPENED_FLAGS_KEY = 'gemini_aa_opened_flags_v3';
@@ -245,6 +245,8 @@
   let lastUserInputAt = 0;
   let lastAutoApproveClickAt = 0;
   let lastBadgeRenderKey = '';
+  let wasGeneratingInThisTab = false;
+  let hasCompletedReply = false;
   // ==================================================
 
   // ==================== 通用工具函数 ====================
@@ -458,15 +460,56 @@
   }
 
   function getSendButton() {
-    const candidates = document.querySelectorAll(
-      'button.send-button, button[aria-label*="Send"], button[aria-label*="发送"], button[data-test-id="send-button"]'
+    const SIDENAV_ANCESTOR =
+      'bard-sidenav, side-navigation-content, conversations-list, gem-nav-list-item, [data-test-id="conversation"]';
+    const isRealSendBtn = (btn) => {
+      if (!btn || btn.closest('#gemini-aa-root') || btn.closest(SIDENAV_ANCESTOR)) {
+        return false;
+      }
+      const aria = (btn.getAttribute('aria-label') || '').trim();
+      if (
+        btn.classList.contains('send-button') ||
+        btn.getAttribute('data-test-id') === 'send-button' ||
+        /^(?:发送|提交|send(?:\s+message)?|submit)$/i.test(aria)
+      ) {
+        return true;
+      }
+      const matIcon = btn.querySelector('mat-icon');
+      const iconName = (
+        matIcon?.getAttribute('fonticon') ||
+        matIcon?.getAttribute('data-mat-icon-name') ||
+        matIcon?.textContent ||
+        ''
+      )
+        .trim()
+        .toLowerCase();
+      return iconName === 'arrow_upward' || iconName === 'send';
+    };
+
+    // 严格优先从底部主输入区查找，防止侧边栏历史对话标题含“发送”的更多选项按钮误匹配
+    const composerRoots = document.querySelectorAll(
+      'input-area-v2, .input-area-container, fieldset.input-area'
     );
-    for (const btn of candidates) {
-      if (!btn.closest('#gemini-aa-root') && isElementVisible(btn)) {
+    for (const root of composerRoots) {
+      if (root.closest('#gemini-aa-root') || root.closest(SIDENAV_ANCESTOR)) {
+        continue;
+      }
+      for (const btn of root.querySelectorAll('button')) {
+        if (isRealSendBtn(btn) && isElementVisible(btn)) {
+          return btn;
+        }
+      }
+    }
+
+    const fallbackBtns = document.querySelectorAll(
+      'button.send-button, button[data-test-id="send-button"], button[aria-label="发送"], button[aria-label="Send"], button[aria-label="Send message"]'
+    );
+    for (const btn of fallbackBtns) {
+      if (isRealSendBtn(btn) && isElementVisible(btn)) {
         return btn;
       }
     }
-    return candidates[0] || null;
+    return null;
   }
 
   function isGenerating() {
@@ -1752,6 +1795,8 @@
     decisionInFlightKey = '';
     needsHumanChoice = false;
     editingItemId = null;
+    wasGeneratingInThisTab = false;
+    hasCompletedReply = false;
     if (isNewChatPath(nextPath)) {
       taskModeAppliedForSession = false;
     }
@@ -1796,7 +1841,7 @@
 
   function cleanTitle(raw) {
     return (raw || 'Gemini')
-      .replace(/^\[(?:⏳审批|🙋待选择|⚡运行|📋排队\d+|⏸暂停\d+)\]\s*/, '')
+      .replace(/^(?:\[|【)(?:⏳审批|🙋待选择|🙋待选|⚡运行|✅完成|📋排队\d+|⏸暂停\d+)(?:\]|】)\s*/, '')
       .trim();
   }
 
@@ -1812,17 +1857,26 @@
       return;
     }
     const state = getCurrentTabState();
+    if (state === 'generating') {
+      wasGeneratingInThisTab = true;
+      hasCompletedReply = false;
+    } else if (state === 'idle' && wasGeneratingInThisTab) {
+      wasGeneratingInThisTab = false;
+      hasCompletedReply = true;
+    }
     let prefix = '';
     if (state === 'approval') {
-      prefix = '[⏳审批] ';
+      prefix = '【⏳审批】';
     } else if (needsHumanChoice) {
-      prefix = '[🙋待选择] ';
+      prefix = '【🙋待选】';
     } else if (queuePaused && queue.length > 0) {
-      prefix = `[⏸暂停${queue.length}] `;
+      prefix = `【⏸暂停${queue.length}】`;
     } else if (queue.length > 0) {
-      prefix = `[📋排队${queue.length}] `;
+      prefix = `【📋排队${queue.length}】`;
     } else if (state === 'generating') {
-      prefix = '[⚡运行] ';
+      prefix = '【⚡运行】';
+    } else if (hasCompletedReply) {
+      prefix = '【✅完成】';
     }
     const targetTitle = prefix + basePageTitle;
     if (document.title !== targetTitle) {
@@ -3649,7 +3703,7 @@
       { label: '自动续跑 + vLLM 智能回复', key: 'autoContinue' },
       { label: '回车消息排队', key: 'queueEnabled' },
       { label: '新对话默认「任务」模式', key: 'autoTaskModeOnNewChat' },
-      { label: '双空格唤出提示词', key: 'promptMenuEnabled' },
+      { label: '空输入框点击弹出提示词', key: 'promptMenuEnabled' },
     ];
     for (const item of coreToggles) {
       popoverEl.appendChild(renderToggleRow(item));
@@ -4479,7 +4533,7 @@
     promptPickerEl.style.transform = 'translateX(-50%)';
   }
 
-  function openPromptPicker(editor, removeLeadingSpace) {
+  function openPromptPicker(editor, removeLeadingSpace, focusSearch = true) {
     ensurePromptUI();
     if (!promptPickerEl) {
       return;
@@ -4503,7 +4557,7 @@
     promptPickerActiveIdx = 0;
     promptPickerOpen = true;
     promptPickerEl.classList.add('open');
-    renderPromptPicker(true);
+    renderPromptPicker(focusSearch);
     positionPromptPicker();
   }
 
@@ -4634,7 +4688,7 @@
       const foot = document.createElement('div');
       foot.className = 'gaa-pp-foot';
       const footLeft = document.createElement('span');
-      footLeft.textContent = '双空格唤出 · Enter 填入 · Shift+Enter 填入并发送 · Tab 仅填入 · Esc 关闭';
+      footLeft.textContent = '空输入框点击弹出（打字自动收起）· 点击填入 · Shift+点直接发送 · Esc 关闭';
       const footRight = document.createElement('span');
       footRight.textContent = '点击 ⚙️ 可增删改/导入导出';
       foot.append(footLeft, footRight);
@@ -5189,22 +5243,11 @@
   }
 
   function setupPromptMenuListeners() {
-    // 在 Gemini 输入框内捕获「快速双空格」唤出自定义提示词菜单
+    // 空白输入框点击时自动弹出提示词菜单（不抢输入焦点；开始打字立刻自动收起，零干扰中文输入法）
     document.addEventListener(
-      'keydown',
+      'click',
       (e) => {
         if (!settings.promptMenuEnabled || promptManagerOpen) {
-          return;
-        }
-        if (e.isComposing || e.keyCode === 229) {
-          return;
-        }
-        if (promptPickerOpen) {
-          if (e.key === 'Escape') {
-            e.preventDefault();
-            e.stopPropagation();
-            closePromptPicker(true);
-          }
           return;
         }
         const editor = getEditor();
@@ -5215,24 +5258,46 @@
         if (!target || (target !== editor && !editor.contains(target))) {
           return;
         }
-        if (e.key === ' ' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
-          const now = Date.now();
-          if (lastSpaceEditor === editor && now - lastSpaceAt <= 420) {
+        if (getEditorRawText(editor).length === 0) {
+          if (!promptPickerOpen) {
+            openPromptPicker(editor, false, false);
+          }
+        } else if (promptPickerOpen) {
+          closePromptPicker(false);
+        }
+      },
+      true
+    );
+
+    // 用户在输入框开始输入文字或启用中文输入法时，立即自动收起提示词菜单
+    const autoCloseOnTyping = (e) => {
+      if (!promptPickerOpen) {
+        return;
+      }
+      const editor = getEditor();
+      if (!editor) {
+        return;
+      }
+      const target = e.target;
+      if (target && (target === editor || editor.contains(target))) {
+        if (e.type === 'compositionstart' || getEditorRawText(editor).length > 0) {
+          closePromptPicker(false);
+        }
+      }
+    };
+    document.addEventListener('input', autoCloseOnTyping, true);
+    document.addEventListener('compositionstart', autoCloseOnTyping, true);
+
+    // Esc 关闭选词菜单
+    document.addEventListener(
+      'keydown',
+      (e) => {
+        if (promptPickerOpen) {
+          if (e.key === 'Escape') {
             e.preventDefault();
             e.stopPropagation();
-            if (typeof e.stopImmediatePropagation === 'function') {
-              e.stopImmediatePropagation();
-            }
-            lastSpaceAt = 0;
-            lastSpaceEditor = null;
-            openPromptPicker(editor, true);
-            return;
+            closePromptPicker(true);
           }
-          lastSpaceAt = now;
-          lastSpaceEditor = editor;
-        } else if (e.key !== 'Shift' && e.key !== 'Control' && e.key !== 'Alt' && e.key !== 'Meta') {
-          lastSpaceAt = 0;
-          lastSpaceEditor = null;
         }
       },
       true
@@ -5361,7 +5426,8 @@
       promptPickerOpen &&
       promptPickerEl &&
       !promptPickerEl.contains(e.target) &&
-      !(popoverEl && popoverEl.contains(e.target))
+      !(popoverEl && popoverEl.contains(e.target)) &&
+      !(getEditor() && (e.target === getEditor() || getEditor().contains(e.target)))
     ) {
       closePromptPicker(false);
     }
