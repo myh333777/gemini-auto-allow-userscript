@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini MCP & Task Auto Always Allow (+ Prompt Queue & Multi-Tab)
 // @namespace    https://github.com/myh333777/gemini-auto-allow-userscript
-// @version      4.0.2
+// @version      4.0.3
 // @description  全能 Gemini 网页版增强助手：融合多账号 5小时/周度额度监控（右侧贴边双圆环进度条 + 点开看全部已登录账号 + 跨标签共享缓存智能刷新）；后台 Subagent 运行态精准识别（【🤖子代理N/M】）；S1 决策 + S2（vllm-sr/auto）精准代答；自动放行权限审批；空输入框点击弹出提示词菜单与词库管理；新对话默认切「任务」模式；回车消息排队与多标签总览。
 // @author       myh333777
 // @match        https://gemini.google.com/*
@@ -19,7 +19,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '4.0.2';
+  const SCRIPT_VERSION = '4.0.3';
   const STORAGE_SETTINGS_KEY = 'gemini_aa_settings_v3';
   const STORAGE_QUEUE_PREFIX = 'gemini_aa_queue_v3:';
   const STORAGE_OPENED_FLAGS_KEY = 'gemini_aa_opened_flags_v3';
@@ -2483,8 +2483,8 @@
       }
       .gaa-edge-btn {
         position: relative;
-        width: 28px;
-        height: 30px;
+        width: 34px;
+        height: 32px;
         padding: 0;
         border: none;
         border-radius: 8px;
@@ -2523,8 +2523,8 @@
       .gaa-edge-grip:hover { color: rgba(138, 180, 248, 0.85); }
       .gaa-ring-btn {
         position: relative;
-        width: 30px;
-        height: 30px;
+        width: 34px;
+        height: 34px;
         padding: 0;
         border: none;
         border-radius: 9px;
@@ -2544,7 +2544,7 @@
       }
       #gemini-aa-quota-popover {
         position: fixed;
-        right: 44px;
+        right: 48px;
         top: 50%;
         transform: translateY(-50%);
         z-index: 99999;
@@ -2705,7 +2705,7 @@
       }
       #gemini-aa-popover {
         position: fixed;
-        right: 38px;
+        right: 48px;
         top: 50%;
         transform: translateY(-50%);
         z-index: 99999;
@@ -4244,6 +4244,23 @@
       tabsDetails.appendChild(row);
     }
     popoverEl.appendChild(tabsDetails);
+
+    // 防休眠提醒：避免浏览器标签页休眠/内存节省暂停后台自动化
+    const hasFrozenTab = allTabs.some((t) => t.maybeFrozen);
+    const sleepTip = document.createElement('div');
+    sleepTip.style.cssText = hasFrozenTab
+      ? 'margin-top:8px;padding:7px 9px;border-radius:8px;background:rgba(253,214,99,0.12);border:1px solid rgba(253,214,99,0.38);color:#fde293;font-size:10.5px;line-height:1.45;'
+      : 'margin-top:8px;padding:7px 9px;border-radius:8px;background:rgba(138,180,248,0.08);border:1px solid rgba(138,180,248,0.2);color:#9aa0a6;font-size:10.5px;line-height:1.45;';
+    const sleepTitle = document.createElement('div');
+    sleepTitle.style.cssText = `font-weight:600;margin-bottom:2px;color:${hasFrozenTab ? '#fdd663' : '#bdc1c6'};`;
+    sleepTitle.textContent = hasFrozenTab
+      ? '⚠️ 检测到后台标签可能已休眠'
+      : '💡 防休眠建议（保持后台自动化）';
+    const sleepDesc = document.createElement('div');
+    sleepDesc.textContent =
+      '浏览器标签休眠 / 内存节省会暂停自动审批与自动回复。建议在浏览器「设置 → 性能 / 内存节省程序」中将 gemini.google.com 加入“始终保持活跃”白名单。';
+    sleepTip.append(sleepTitle, sleepDesc);
+    popoverEl.appendChild(sleepTip);
   }
 
   function createSvgIcon(name, size = 13) {
@@ -5607,49 +5624,51 @@
   function createCircularRingSvg(percent, isWeekly) {
     const NS = 'http://www.w3.org/2000/svg';
     const svg = document.createElementNS(NS, 'svg');
-    svg.setAttribute('width', '26');
-    svg.setAttribute('height', '26');
-    svg.setAttribute('viewBox', '0 0 26 26');
+    svg.setAttribute('width', '32');
+    svg.setAttribute('height', '32');
+    svg.setAttribute('viewBox', '0 0 32 32');
 
-    const r = 10.5;
+    const r = 13.3;
     const c = 2 * Math.PI * r;
     const hasVal = typeof percent === 'number' && !Number.isNaN(percent);
     const clamped = hasVal ? Math.max(0, Math.min(100, Math.round(percent))) : 0;
     const color = getQuotaColor(hasVal ? clamped : null, isWeekly);
 
     const track = document.createElementNS(NS, 'circle');
-    track.setAttribute('cx', '13');
-    track.setAttribute('cy', '13');
+    track.setAttribute('cx', '16');
+    track.setAttribute('cy', '16');
     track.setAttribute('r', String(r));
     track.setAttribute('fill', 'none');
-    track.setAttribute('stroke', 'rgba(255,255,255,0.13)');
-    track.setAttribute('stroke-width', '2.3');
+    track.setAttribute('stroke', 'rgba(255,255,255,0.14)');
+    track.setAttribute('stroke-width', '2.6');
     svg.appendChild(track);
 
     if (hasVal) {
       const arc = document.createElementNS(NS, 'circle');
-      arc.setAttribute('cx', '13');
-      arc.setAttribute('cy', '13');
+      arc.setAttribute('cx', '16');
+      arc.setAttribute('cy', '16');
       arc.setAttribute('r', String(r));
       arc.setAttribute('fill', 'none');
       arc.setAttribute('stroke', color);
-      arc.setAttribute('stroke-width', '2.3');
+      arc.setAttribute('stroke-width', '2.6');
       arc.setAttribute('stroke-linecap', 'round');
       arc.setAttribute('stroke-dasharray', `${c.toFixed(2)} ${c.toFixed(2)}`);
       arc.setAttribute('stroke-dashoffset', (c * (1 - clamped / 100)).toFixed(2));
-      arc.setAttribute('transform', 'rotate(-90 13 13)');
+      arc.setAttribute('transform', 'rotate(-90 16 16)');
       svg.appendChild(arc);
     }
 
     const txt = document.createElementNS(NS, 'text');
-    txt.setAttribute('x', '13');
-    txt.setAttribute('y', '13.4');
+    txt.setAttribute('x', '16');
+    txt.setAttribute('y', '16.5');
     txt.setAttribute('text-anchor', 'middle');
     txt.setAttribute('dominant-baseline', 'central');
-    txt.setAttribute('fill', hasVal ? '#e8eaed' : '#9aa0a6');
-    txt.setAttribute('font-size', clamped >= 100 ? '7' : '8.5');
+    txt.setAttribute('fill', hasVal ? '#f1f3f4' : '#9aa0a6');
+    const fontSize = !hasVal ? '10.5' : clamped >= 100 ? '9.2' : clamped >= 10 ? '11.5' : '12.5';
+    txt.setAttribute('font-size', fontSize);
     txt.setAttribute('font-weight', '700');
-    txt.setAttribute('font-family', 'system-ui, -apple-system, sans-serif');
+    txt.setAttribute('letter-spacing', '-0.3');
+    txt.setAttribute('font-family', 'system-ui, -apple-system, BlinkMacSystemFont, sans-serif');
     txt.textContent = hasVal ? String(clamped) : '--';
     svg.appendChild(txt);
 
