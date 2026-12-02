@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini MCP & Task Auto Always Allow (+ Prompt Queue & Multi-Tab)
 // @namespace    https://github.com/myh333777/gemini-auto-allow-userscript
-// @version      3.9.0
+// @version      3.9.1
 // @description  自动放行 Gemini 工具/任务权限审批卡片；S1 决策判断后统一交由 S2（vllm-sr/auto）生成贴合上下文的精准回复（告别盲发「继续」）；新增 1.2s 生成态防闪烁滞回与 120ms 扫描节流；修复侧边栏劫持发送按钮；空输入框点击弹出提示词菜单；侧边栏【⚡运行 / ✅完成 / ⏳审批 / 🙋待选 / 📋排队】状态；右侧贴边极简双钮；新对话默认切「任务」模式。
 // @author       myh333777
 // @match        https://gemini.google.com/*
@@ -19,7 +19,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '3.9.0';
+  const SCRIPT_VERSION = '3.9.1';
   const STORAGE_SETTINGS_KEY = 'gemini_aa_settings_v3';
   const STORAGE_QUEUE_PREFIX = 'gemini_aa_queue_v3:';
   const STORAGE_OPENED_FLAGS_KEY = 'gemini_aa_opened_flags_v3';
@@ -48,8 +48,9 @@
   const S2_TIMEOUT_MS = 18000; // System Two 生成回复超时
   const DECISION_BACKOFF_MS = 60000; // Decision API 不可达时 60 秒熔断直走正则
   const DECISION_AUTH_BACKOFF_MS = 300000; // 401/403 Key 无效时 5 分钟熔断（修改 Key 立即解除）
-  const DECISION_MIN_CONTINUE_PROB = 0.75; // 达到该置信度才自动回复“继续”
-  const DECISION_MIN_S2_PROB = 0.72; // 达到该置信度才交由 S2 生成恰当回复
+  const DECISION_MIN_CONTINUE_PROB = 0.55; // 四分类 softmax 下单类达到 55% 即显著领先（均匀基线 25%）
+  const DECISION_MIN_S2_PROB = 0.55; // 达到该置信度或合计推进概率 >= 65% 即交由 S2 生成精准回复
+  const DECISION_MIN_PROCEED_COMBINED_PROB = 0.65; // auto_continue + auto_reply_s2 联合推进概率阈值
   const DECISION_MAX_RISK_PROB = 0.35; // S1 风险概率达到或超过该阈值强制交人工
   const DEFAULT_VLLM_BASE_URL = 'https://app.vllm-sr.ai';
   const DEFAULT_S1_MODEL = 'vllm-sr/d3-flash';
@@ -1377,12 +1378,16 @@
     if (!ans || typeof ans.choice !== 'string') {
       return null;
     }
+    const probs = ans.probabilities && typeof ans.probabilities === 'object' ? ans.probabilities : {};
     const prob =
-      typeof ans.probabilities?.[ans.choice] === 'number'
-        ? ans.probabilities[ans.choice]
+      typeof probs[ans.choice] === 'number'
+        ? probs[ans.choice]
         : typeof ans.confidence === 'number'
           ? ans.confidence
           : 0;
+    const proceedProb =
+      (typeof probs.auto_continue === 'number' ? probs.auto_continue : 0) +
+      (typeof probs.auto_reply_s2 === 'number' ? probs.auto_reply_s2 : 0);
     const riskAns = data?.answers?.is_high_risk;
     let riskProb = 0;
     if (riskAns) {
@@ -1394,7 +1399,7 @@
         riskProb = 1;
       }
     }
-    return { choice: ans.choice, prob, riskProb };
+    return { choice: ans.choice, prob, proceedProb, riskProb };
   }
 
   function queryDecisionModel(contextText) {
@@ -1712,10 +1717,13 @@
           }
 
           // 无论 S1 判定 auto_continue 还是 auto_reply_s2，优先交由 S2（思考2模型）撰写贴合上下文的精准回复，不再机械发“继续”
+          const isProceedChoice = verdict.choice === 'auto_reply_s2' || verdict.choice === 'auto_continue';
+          const proceedConfident =
+            (verdict.choice === 'auto_reply_s2' && verdict.prob >= DECISION_MIN_S2_PROB) ||
+            (verdict.choice === 'auto_continue' && verdict.prob >= DECISION_MIN_CONTINUE_PROB) ||
+            (isProceedChoice && (verdict.proceedProb || 0) >= DECISION_MIN_PROCEED_COMBINED_PROB);
           const shouldCallS2 =
-            settings.s2AutoReplyEnabled &&
-            ((verdict.choice === 'auto_reply_s2' && verdict.prob >= DECISION_MIN_S2_PROB) ||
-              (verdict.choice === 'auto_continue' && verdict.prob >= DECISION_MIN_CONTINUE_PROB));
+            settings.s2AutoReplyEnabled && isProceedChoice && proceedConfident;
 
           if (shouldCallS2) {
             decisionInFlightKey = info.key;
