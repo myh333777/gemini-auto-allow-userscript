@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini MCP & Task Auto Always Allow (+ Prompt Queue & Multi-Tab)
 // @namespace    https://github.com/myh333777/gemini-auto-allow-userscript
-// @version      4.0.4
+// @version      4.1.0
 // @description  全能 Gemini 网页版增强助手：融合多账号 5小时/周度额度监控（右侧贴边双圆环进度条 + 点开看全部已登录账号 + 跨标签共享缓存智能刷新）；后台 Subagent 运行态精准识别（【🤖子代理N/M】）；S1 决策 + S2（vllm-sr/auto）精准代答；自动放行权限审批；空输入框点击弹出提示词菜单与词库管理；新对话默认切「任务」模式；回车消息排队与多标签总览。
 // @author       myh333777
 // @match        https://gemini.google.com/*
@@ -19,7 +19,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '4.0.4';
+  const SCRIPT_VERSION = '4.1.0';
   const STORAGE_SETTINGS_KEY = 'gemini_aa_settings_v3';
   const STORAGE_QUEUE_PREFIX = 'gemini_aa_queue_v3:';
   const STORAGE_OPENED_FLAGS_KEY = 'gemini_aa_opened_flags_v3';
@@ -38,6 +38,8 @@
   const CONTINUE_TEXT = '继续';
   const CONTINUE_STABLE_MS = 2000;
   const MAX_CONSECUTIVE_CONTINUES = 10;
+  const MAC_RECONNECT_REPLY_TEXT = '@Mac 继续';
+  const MAX_CONSECUTIVE_MAC_RECONNECTS = 2; // 连续最多自动重连 2 次，若仍断开交人工检查 AgentDock
   const QUEUE_DISPATCH_STABLE_MS = 1300;
   const POST_DISPATCH_COOLDOWN_MS = 3200;
   const STUCK_APPROVAL_SEND_DELAY_MS = 600;
@@ -258,6 +260,7 @@
   let hasCompletedReply = false;
   let lastRawGeneratingAt = 0;
   let scanThrottleTimer = null;
+  let consecutiveMacReconnects = 0;
 
   // 多账号额度监控状态
   let quotaAccountsData = {};
@@ -439,7 +442,8 @@
     if (!editor) {
       return false;
     }
-    if (!document.hidden) {
+    const isMentionCommand = /^@[A-Za-z0-9_.-]+(?:\s|$)/.test(text);
+    if (!document.hidden || isMentionCommand) {
       try {
         editor.focus();
       } catch (_) {
@@ -449,6 +453,43 @@
 
     if (editor.tagName === 'TEXTAREA' || editor.tagName === 'INPUT') {
       editor.value = text;
+    } else if (isMentionCommand) {
+      // Gemini 的 @Mac 是 Quill inline-chip，需逐字触发 @Mac + 空格才能生成真实 MCP 提及芯片
+      const m = text.match(/^(@[A-Za-z0-9_.-]+)(\s*)([\s\S]*)$/);
+      const mentionToken = m ? m[1] : '@Mac';
+      const trailing = m ? m[3] : '';
+      let chipInserted = false;
+      try {
+        editor.replaceChildren();
+        editor.classList.remove('ql-blank');
+        const sel = window.getSelection();
+        if (sel) {
+          const range = document.createRange();
+          range.selectNodeContents(editor);
+          range.collapse(false);
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+        for (const ch of `${mentionToken} `) {
+          editor.dispatchEvent(new KeyboardEvent('keydown', { key: ch, bubbles: true }));
+          document.execCommand('insertText', false, ch);
+          editor.dispatchEvent(new InputEvent('input', { bubbles: true, data: ch, inputType: 'insertText' }));
+          editor.dispatchEvent(new KeyboardEvent('keyup', { key: ch, bubbles: true }));
+        }
+        if (trailing) {
+          document.execCommand('insertText', false, trailing);
+          editor.dispatchEvent(new InputEvent('input', { bubbles: true, data: trailing, inputType: 'insertText' }));
+        }
+        chipInserted = Boolean(editor.innerText && editor.innerText.trim().length > 0);
+      } catch (_) {
+        chipInserted = false;
+      }
+      if (!chipInserted) {
+        const p = document.createElement('p');
+        p.textContent = text;
+        editor.replaceChildren(p);
+        editor.classList.remove('ql-blank');
+      }
     } else {
       const lines = text.split('\n');
       const nodes = lines.map((line) => {
@@ -1330,6 +1371,22 @@
     });
   }
 
+  function matchesMacDisconnectCue(tail) {
+    if (!tail) {
+      return false;
+    }
+    const mentionsMac =
+      /@Mac|Mac\s*MCP|Mac\s*本地|本机\s*Mac|AgentDock|本地桥接|Mac\s*连接/i.test(tail);
+    if (!mentionsMac) {
+      return false;
+    }
+    const saysDisconnected =
+      /(?:已断开|断开了|暂时断开|连接中断|未连接|连接丢失|连接失败|掉线|未挂载|重新挂载|重连\s*@?Mac|重新连接|请(?:先)?(?:确认|重连|重新挂载)|无法直接(?:读写|访问|修改|执行)|not\s+connected|disconnected|offline|reconnect)/i.test(
+        tail
+      );
+    return saysDisconnected;
+  }
+
   const INTERACTIVE_CUE_PATTERN =
     /[？?]|(?:是否|要不要|需要我|请确认|请回复|请选择|倾向哪个|哪一种|方案\s*[A-Da-d1-4]|继续|下一步|proceed|continue|confirm|choose|which\s+option|would\s+you\s+like|let\s+me\s+know)/i;
 
@@ -1667,6 +1724,19 @@
       return;
     }
 
+    // 机械自动探测：@Mac 连接断开时直接走快速通道回复「@Mac 继续」（不走 S1/S2，最多连续重试 2 次防死循环）
+    const isMacDisconnected = matchesMacDisconnectCue(info.tail);
+    if (!isMacDisconnected) {
+      consecutiveMacReconnects = 0;
+    } else if (consecutiveMacReconnects >= MAX_CONSECUTIVE_MAC_RECONNECTS) {
+      lastHandledResponseKey = info.key;
+      needsHumanChoice = true;
+      lastDecisionStatus = '⚠️ @Mac 重连2次仍断开→待人工';
+      markInjected();
+      console.warn('[Gemini Auto Allow] @Mac 连续自动重连 2 次后仍提示断开，已暂停并交人工检查 AgentDock');
+      return;
+    }
+
     const canUseDecision =
       settings.decisionEnabled &&
       Boolean(resolveSystemOneUrl(settings.decisionApiUrl)) &&
@@ -1674,7 +1744,7 @@
       typeof GM_xmlhttpRequest === 'function';
 
     // 未启用 Decision 或处于熔断期时：若出现任务模式结构化多选卡片，不盲目用正则回复“继续”
-    if (!canUseDecision) {
+    if (!isMacDisconnected && !canUseDecision) {
       if (!settings.allowRegexBlindContinue) {
         return;
       }
@@ -1684,7 +1754,7 @@
       if (!matchesContinueTail(info.tail)) {
         return;
       }
-    } else if (settings.decisionSmartGate && !hasInteractiveCue(info)) {
+    } else if (!isMacDisconnected && settings.decisionSmartGate && !hasInteractiveCue(info)) {
       // 智能省额度门控：普通非交互回答直接跳过 S1 调用
       lastHandledResponseKey = info.key;
       return;
@@ -1729,6 +1799,12 @@
       }
       const latest = getLastModelResponseInfo();
       if (!latest || latest.key !== info.key || latest.key === lastHandledResponseKey) {
+        return;
+      }
+
+      if (isMacDisconnected) {
+        consecutiveMacReconnects += 1;
+        doSendReply(MAC_RECONNECT_REPLY_TEXT, `@Mac重连(${consecutiveMacReconnects}/${MAX_CONSECUTIVE_MAC_RECONNECTS})`);
         return;
       }
 
@@ -1886,6 +1962,7 @@
     wasGeneratingInThisTab = false;
     hasCompletedReply = false;
     lastRawGeneratingAt = 0;
+    consecutiveMacReconnects = 0;
     if (isNewChatPath(nextPath)) {
       taskModeAppliedForSession = false;
     }
