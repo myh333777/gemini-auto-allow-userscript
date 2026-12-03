@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini MCP & Task Auto Always Allow (+ Prompt Queue & Multi-Tab)
 // @namespace    https://github.com/myh333777/gemini-auto-allow-userscript
-// @version      4.0.3
+// @version      4.0.4
 // @description  全能 Gemini 网页版增强助手：融合多账号 5小时/周度额度监控（右侧贴边双圆环进度条 + 点开看全部已登录账号 + 跨标签共享缓存智能刷新）；后台 Subagent 运行态精准识别（【🤖子代理N/M】）；S1 决策 + S2（vllm-sr/auto）精准代答；自动放行权限审批；空输入框点击弹出提示词菜单与词库管理；新对话默认切「任务」模式；回车消息排队与多标签总览。
 // @author       myh333777
 // @match        https://gemini.google.com/*
@@ -19,7 +19,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '4.0.3';
+  const SCRIPT_VERSION = '4.0.4';
   const STORAGE_SETTINGS_KEY = 'gemini_aa_settings_v3';
   const STORAGE_QUEUE_PREFIX = 'gemini_aa_queue_v3:';
   const STORAGE_OPENED_FLAGS_KEY = 'gemini_aa_opened_flags_v3';
@@ -5691,40 +5691,30 @@
     let origTop = 0;
     let dragging = false;
     let moved = false;
+    let activePointerId = null;
 
-    edgeDock.addEventListener('pointerdown', (e) => {
-      if (e.button !== 0) return;
-      const r = edgeDock.getBoundingClientRect();
-      startY = e.clientY;
-      origTop = r.top;
-      dragging = true;
-      moved = false;
-      try {
-        edgeDock.setPointerCapture(e.pointerId);
-      } catch (_) {}
-    });
-
-    edgeDock.addEventListener('pointermove', (e) => {
-      if (!dragging) return;
+    const onMove = (e) => {
+      if (!dragging || (activePointerId !== null && e.pointerId !== activePointerId)) return;
       const dy = e.clientY - startY;
-      if (!moved && Math.abs(dy) < 5) return;
+      if (!moved && Math.abs(dy) < 6) return;
       moved = true;
       const h = edgeDock.offsetHeight || 160;
       const top = Math.max(40, Math.min(window.innerHeight - h - 40, origTop + dy));
       edgeDock.style.top = `${Math.round(top)}px`;
       edgeDock.style.transform = 'none';
-    });
+    };
 
     const finish = (e) => {
-      if (!dragging) return;
+      if (!dragging || (activePointerId !== null && e.pointerId !== activePointerId)) return;
       dragging = false;
-      try {
-        edgeDock.releasePointerCapture(e.pointerId);
-      } catch (_) {}
+      activePointerId = null;
+      window.removeEventListener('pointermove', onMove, true);
+      window.removeEventListener('pointerup', finish, true);
+      window.removeEventListener('pointercancel', finish, true);
       if (moved) {
         const r = edgeDock.getBoundingClientRect();
         saveUiPosition('edgeDockY', { top: Math.round(r.top) });
-        // 防止松手时误触按钮 click
+        // 防止真正拖动松手时误触按钮 click
         const blockClick = (ev) => {
           ev.preventDefault();
           ev.stopPropagation();
@@ -5735,8 +5725,21 @@
         }, 120);
       }
     };
-    edgeDock.addEventListener('pointerup', finish);
-    edgeDock.addEventListener('pointercancel', finish);
+
+    edgeDock.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      const r = edgeDock.getBoundingClientRect();
+      startY = e.clientY;
+      origTop = r.top;
+      dragging = true;
+      moved = false;
+      activePointerId = e.pointerId;
+      // 注意：不要在 pointerdown 时对父容器调用 setPointerCapture，否则 Chromium 会把 click 重定向到父容器导致子按钮点不动
+      window.addEventListener('pointermove', onMove, true);
+      window.addEventListener('pointerup', finish, true);
+      window.addEventListener('pointercancel', finish, true);
+    });
+
     applyEdgeDockY(edgeDock);
   }
 
