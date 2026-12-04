@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini MCP & Task Auto Always Allow (+ Prompt Queue & Multi-Tab)
 // @namespace    https://github.com/myh333777/gemini-auto-allow-userscript
-// @version      4.1.1
+// @version      4.1.2
 // @description  全能 Gemini 网页版增强助手：融合多账号 5小时/周度额度监控（右侧贴边双圆环进度条 + 点开看全部已登录账号 + 跨标签共享缓存智能刷新）；后台 Subagent 运行态精准识别（【🤖子代理N/M】）；S1 决策 + S2（vllm-sr/auto）精准代答；自动放行权限审批；空输入框点击弹出提示词菜单与词库管理；新对话默认切「任务」模式；回车消息排队与多标签总览。
 // @author       myh333777
 // @match        https://gemini.google.com/*
@@ -19,7 +19,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '4.1.1';
+  const SCRIPT_VERSION = '4.1.2';
   const STORAGE_SETTINGS_KEY = 'gemini_aa_settings_v3';
   const STORAGE_QUEUE_PREFIX = 'gemini_aa_queue_v3:';
   const STORAGE_OPENED_FLAGS_KEY = 'gemini_aa_opened_flags_v3';
@@ -455,9 +455,11 @@
       editor.value = text;
     } else if (isMentionCommand) {
       // Gemini 的 @Mac 是 Quill inline-chip，需逐字触发 @Mac + 空格才能生成真实 MCP 提及芯片
-      const m = text.match(/^(@[A-Za-z0-9_.-]+)(\s*)([\s\S]*)$/);
+      const normalized = text.replace(/\r\n/g, '\n');
+      const m = normalized.match(/^(@[A-Za-z0-9_.-]+)([\t ]*)(\n?)([\s\S]*)$/);
       const mentionToken = m ? m[1] : '@Mac';
-      const trailing = m ? m[3] : '';
+      const hasNewlineAfterMention = Boolean(m && m[3] === '\n');
+      const trailing = m ? m[4] : '';
       let chipInserted = false;
       try {
         editor.replaceChildren();
@@ -477,17 +479,44 @@
           editor.dispatchEvent(new KeyboardEvent('keyup', { key: ch, bubbles: true }));
         }
         if (trailing) {
-          document.execCommand('insertText', false, trailing);
-          editor.dispatchEvent(new InputEvent('input', { bubbles: true, data: trailing, inputType: 'insertText' }));
+          if (!hasNewlineAfterMention && !trailing.includes('\n')) {
+            document.execCommand('insertText', false, trailing);
+            editor.dispatchEvent(new InputEvent('input', { bubbles: true, data: trailing, inputType: 'insertText' }));
+          } else {
+            // 多行文本不能直接传给 execCommand('insertText')（Quill 会截断换行后的所有行），逐行追加 <p> 完整保留
+            const lines = trailing.split('\n');
+            if (!hasNewlineAfterMention && lines.length > 0 && lines[0].length > 0) {
+              const firstLine = lines.shift();
+              document.execCommand('insertText', false, firstLine);
+            }
+            for (const line of lines) {
+              const p = document.createElement('p');
+              if (line.length === 0) {
+                p.appendChild(document.createElement('br'));
+              } else {
+                p.textContent = line;
+              }
+              editor.appendChild(p);
+            }
+            editor.dispatchEvent(new Event('input', { bubbles: true }));
+          }
         }
         chipInserted = Boolean(editor.innerText && editor.innerText.trim().length > 0);
       } catch (_) {
         chipInserted = false;
       }
       if (!chipInserted) {
-        const p = document.createElement('p');
-        p.textContent = text;
-        editor.replaceChildren(p);
+        const lines = normalized.split('\n');
+        const nodes = lines.map((line) => {
+          const p = document.createElement('p');
+          if (line.length === 0) {
+            p.appendChild(document.createElement('br'));
+          } else {
+            p.textContent = line;
+          }
+          return p;
+        });
+        editor.replaceChildren(...nodes);
         editor.classList.remove('ql-blank');
       }
     } else {
