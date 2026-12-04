@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini MCP & Task Auto Always Allow (+ Prompt Queue & Multi-Tab)
 // @namespace    https://github.com/myh333777/gemini-auto-allow-userscript
-// @version      4.1.0
+// @version      4.1.1
 // @description  全能 Gemini 网页版增强助手：融合多账号 5小时/周度额度监控（右侧贴边双圆环进度条 + 点开看全部已登录账号 + 跨标签共享缓存智能刷新）；后台 Subagent 运行态精准识别（【🤖子代理N/M】）；S1 决策 + S2（vllm-sr/auto）精准代答；自动放行权限审批；空输入框点击弹出提示词菜单与词库管理；新对话默认切「任务」模式；回车消息排队与多标签总览。
 // @author       myh333777
 // @match        https://gemini.google.com/*
@@ -19,7 +19,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '4.1.0';
+  const SCRIPT_VERSION = '4.1.1';
   const STORAGE_SETTINGS_KEY = 'gemini_aa_settings_v3';
   const STORAGE_QUEUE_PREFIX = 'gemini_aa_queue_v3:';
   const STORAGE_OPENED_FLAGS_KEY = 'gemini_aa_opened_flags_v3';
@@ -1387,6 +1387,33 @@
     return saysDisconnected;
   }
 
+  function matchesDaemonBackgroundWait(tail) {
+    if (!tail) {
+      return false;
+    }
+    return /(?:后台任务\s*[A-Za-z0-9_-]*\s*已交由本地守护进程接管|已交由本地守护进程接管|当前暂停等待回调|等待本地守护进程回调|等待后台(?:任务)?回调|本地守护进程(?:正在)?(?:接管|监听|托管)[\s\S]{0,40}(?:暂停|等待回调|无需继续))/i.test(
+      tail
+    );
+  }
+
+  function matchesExplicitHumanChoiceWait(tail) {
+    if (!tail) {
+      return false;
+    }
+    return /【等待人工选择】|请回复序号[，,]?\s*当前暂停等待/i.test(tail);
+  }
+
+  function isLastReplyDaemonBackgroundWait() {
+    const responses = document.querySelectorAll('model-response');
+    if (!responses.length) {
+      return false;
+    }
+    const last = responses[responses.length - 1];
+    const contentEl = last.querySelector('message-content') || last;
+    const tail = normalizeText(contentEl).slice(-600);
+    return matchesDaemonBackgroundWait(tail);
+  }
+
   const INTERACTIVE_CUE_PATTERN =
     /[？?]|(?:是否|要不要|需要我|请确认|请回复|请选择|倾向哪个|哪一种|方案\s*[A-Da-d1-4]|继续|下一步|proceed|continue|confirm|choose|which\s+option|would\s+you\s+like|let\s+me\s+know)/i;
 
@@ -1724,6 +1751,26 @@
       return;
     }
 
+    // gemini-agent 协议硬拦截：后台守护接管 / 显式等待人工选择，直接跳过 S1/S2 绝不自动回复
+    if (matchesDaemonBackgroundWait(info.tail)) {
+      lastHandledResponseKey = info.key;
+      needsHumanChoice = false;
+      consecutiveMacReconnects = 0;
+      lastDecisionStatus = '🔄 后台守护接管中（等待回调）';
+      updateTabTitle();
+      markInjected();
+      return;
+    }
+    if (matchesExplicitHumanChoiceWait(info.tail)) {
+      lastHandledResponseKey = info.key;
+      needsHumanChoice = true;
+      consecutiveMacReconnects = 0;
+      lastDecisionStatus = '🙋 等待人工选择（已暂停）';
+      updateTabTitle();
+      markInjected();
+      return;
+    }
+
     // 机械自动探测：@Mac 连接断开时直接走快速通道回复「@Mac 继续」（不走 S1/S2，最多连续重试 2 次防死循环）
     const isMacDisconnected = matchesMacDisconnectCue(info.tail);
     if (!isMacDisconnected) {
@@ -2002,13 +2049,14 @@
     if (hasPendingConfirmationCard()) return 'approval';
     if (isGenerating()) return 'generating';
     if (queue.length > 0) return 'queued';
+    if (isLastReplyDaemonBackgroundWait()) return 'background';
     return 'idle';
   }
 
   function cleanTitle(raw) {
     return (raw || 'Gemini')
       .replace(
-        /^(?:\[|【)(?:⏳审批|🙋待选择|🙋待选|⚡运行|🤖子代理[^\】\]]*|✅完成|📋排队\d+|⏸暂停\d+)(?:\]|】)\s*/,
+        /^(?:\[|【)(?:⏳审批|🙋待选择|🙋待选|⚡运行|🤖子代理[^\】\]]*|🔄后台|✅完成|📋排队\d+|⏸暂停\d+)(?:\]|】)\s*/,
         ''
       )
       .trim();
@@ -2029,9 +2077,9 @@
     if (state === 'generating') {
       wasGeneratingInThisTab = true;
       hasCompletedReply = false;
-    } else if (state === 'idle' && wasGeneratingInThisTab) {
+    } else if ((state === 'idle' || state === 'background') && wasGeneratingInThisTab) {
       wasGeneratingInThisTab = false;
-      hasCompletedReply = true;
+      hasCompletedReply = state === 'idle';
       schedulePostReplyQuotaRefresh();
     }
     let prefix = '';
@@ -2046,6 +2094,8 @@
     } else if (state === 'generating') {
       const sub = getRunningSubagentsInfo();
       prefix = sub.running ? `【🤖子代理${sub.summary || '运行'}】` : '【⚡运行】';
+    } else if (state === 'background') {
+      prefix = '【🔄后台】';
     } else if (hasCompletedReply) {
       prefix = '【✅完成】';
     }
@@ -4285,6 +4335,7 @@
     const stateLabelMap = {
       approval: ['卡审批', 'approval'],
       generating: ['运行中', 'generating'],
+      background: ['后台中', 'generating'],
       queued: ['排队中', 'queued'],
       idle: ['空闲', 'idle'],
     };
