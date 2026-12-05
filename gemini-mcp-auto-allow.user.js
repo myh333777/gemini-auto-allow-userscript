@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini MCP & Task Auto Always Allow (+ Prompt Queue & Multi-Tab)
 // @namespace    https://github.com/myh333777/gemini-auto-allow-userscript
-// @version      4.2.2
+// @version      4.3.0
 // @description  全能 Gemini 网页版增强助手：融合多账号 5小时/周度额度监控（右侧贴边双圆环进度条 + 点开看全部已登录账号 + 跨标签共享缓存智能刷新）；后台 Subagent 运行态精准识别（【🤖子代理N/M】）；S1 决策 + S2（vllm-sr/auto）精准代答；自动放行权限审批；空输入框点击弹出提示词菜单与词库管理；新对话默认切「任务」模式；回车消息排队与多标签总览。
 // @author       myh333777
 // @match        https://gemini.google.com/*
@@ -19,7 +19,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '4.2.2';
+  const SCRIPT_VERSION = '4.3.0';
   const STORAGE_SETTINGS_KEY = 'gemini_aa_settings_v3';
   const STORAGE_QUEUE_PREFIX = 'gemini_aa_queue_v3:';
   const STORAGE_OPENED_FLAGS_KEY = 'gemini_aa_opened_flags_v3';
@@ -75,10 +75,11 @@
     decisionModel: DEFAULT_S1_MODEL,
     decisionApiKey: DEFAULT_TRIAL_VLLM_KEY, // 内置试用 Key，建议在面板点击「替换 Key」换为自己的免费 Key
     vllmTrialMigrated: true,
-    s2AutoReplyEnabled: true, // S1 判定可低风险代答时，调用 S2 (vllm-sr/auto) 生成恰当短回复
+    s2DirectReaderMigrated: true,
+    s2AutoReplyEnabled: true, // 默认由思考二 (vllm-sr/auto) 直接通读每条回复，按语义统一决定是否回复/自动挂载 @Mac/结束/交人工
     s2SendMode: 'direct', // 'direct' = 低风险直接发出；'queue' = 填入排队栏暂停等你确认
     allowRegexBlindContinue: false, // 默认关闭正则盲发「继续」，统一由 S1 判断 + S2 生成精准回复
-    decisionSmartGate: true, // 仅当末尾包含问句/确认信号/任务等待卡片时调用 S1，省普通闲聊额度
+    decisionSmartGate: false, // 关闭正则关键词门控，让思考二直接按语义通读每条回复，避免写死漏判
     queueEnabled: true,
     queueMergeByDefault: false, // false = 默认逐条独立发；true = 默认合并到上一条
     sidebarFlagWatch: true, // 监测侧边栏带小旗子/待审批图标的会话并后台自动打开
@@ -108,6 +109,11 @@
             merged.decisionEnabled = true;
           }
           merged.vllmTrialMigrated = true;
+        }
+        if (!parsed.s2DirectReaderMigrated) {
+          merged.s2DirectReaderMigrated = true;
+          merged.decisionSmartGate = false;
+          merged.s2AutoReplyEnabled = true;
         }
         if (merged.s2SendMode !== 'direct' && merged.s2SendMode !== 'queue') {
           merged.s2SendMode = 'direct';
@@ -1698,6 +1704,45 @@
     return text.slice(0, 240);
   }
 
+  function parseS2DecisionResponse(raw) {
+    if (!raw || typeof raw !== 'string') {
+      return null;
+    }
+    const stripped = raw
+      .replace(/<think>[\s\S]*?<\/think>/gi, '')
+      .replace(/^```(?:json)?\s*/i, '')
+      .replace(/\s*```$/i, '')
+      .trim();
+    const jsonMatch = stripped.match(/\{[\s\S]*\}/);
+    if (jsonMatch) {
+      try {
+        const obj = JSON.parse(jsonMatch[0]);
+        const rawAction = String(obj.action || '').trim().toLowerCase();
+        const validActions = new Set(['done', 'need_human', 'reply', 'reply_with_mac']);
+        if (validActions.has(rawAction)) {
+          const reason = String(obj.reason || '').trim().slice(0, 24);
+          const reply = cleanS2ReplyText(String(obj.reply || ''));
+          return { action: rawAction, reply, reason };
+        }
+      } catch (_) {}
+    }
+    // 兜底兼容非 JSON 纯文本返回
+    if (/\bNEED_HUMAN\b/i.test(stripped)) {
+      return { action: 'need_human', reply: '', reason: '需人工确认' };
+    }
+    if (/^(?:DONE|NO_REPLY|无需回复)$/i.test(stripped)) {
+      return { action: 'done', reply: '', reason: '已完成' };
+    }
+    const reply = cleanS2ReplyText(stripped);
+    if (!reply) {
+      return { action: 'done', reply: '', reason: '空回复' };
+    }
+    if (/^@Mac(?:\s|$)/i.test(reply)) {
+      return { action: 'reply_with_mac', reply, reason: '需挂载@Mac' };
+    }
+    return { action: 'reply', reply, reason: '继续推进' };
+  }
+
   function querySystemTwoReply(contextText, options = {}) {
     return new Promise((resolve) => {
       const url = resolveSystemTwoUrl(settings.decisionApiUrl);
@@ -1716,30 +1761,28 @@
         headers.Authorization = `Bearer ${key}`;
       }
 
-      const forceMacHint = options.forceMacMount
-        ? '\n\n[强制诊断] 系统已检测到当前窗口未挂载或断开了 @Mac：你的回复必须严格以 "@Mac " 开头（用于自动触发本机 Mac 工具挂载），紧接着直接下达要在 Mac 本机执行的下一步具体指令。'
-        : '';
-
       const payload = {
         model: DEFAULT_S2_MODEL,
         messages: [
           {
             role: 'system',
             content:
-              '你是用户的无人值守代理回复助手。请结合[当前会话状态]、[用户最近需求]与[AI 最后回复]，代替用户写一句具体、明确、能直接推进下一步的指令回复。严格遵守：\n' +
-              '1) 禁止只回复空泛的“继续”二字——必须明确指出要执行的下一步动作、采纳的具体推荐方案或验收要求；\n' +
-              '2) 【@Mac 自动挂载规则】如果 AI 提到当前窗口没有挂载/断开了 @Mac、缺少 Mac MCP/本地工具/外网权限，或[当前会话状态]显示未挂载 @Mac 且下一步需要操作本机文件/终端/脚本/本地技能（如 enpaper/cnpaper/本地库），你的回复必须严格以 "@Mac " 开头（脚本会自动将其转为真实 @Mac 挂载芯片），并直接指令 AI 在本机执行下一步，不要建议用户另开窗口或手动去终端复制运行；\n' +
-              '3) 【gemini-agent 协同规则】若下一步在本机执行的是耗时超过 30 秒的长任务（如批量抓论文/同步数据库/跑回归或训练/长循环脚本），请在回复中顺带要求按 ~/.agents/skills/gemini-agent/SKILL.md 规范用 gemini_agent.py run（带唯一 --nonce）脱壳到后台执行，挂完后输出 closing_phrase 暂停等待回调；\n' +
-              '4) 仅输出要发送的正文，不要加引号、前缀或解释，控制在 1-2 句话（不超过 140 字），与对话语言一致；\n' +
-              '5) 如果 AI 已进入本地守护进程等待回调、显式要求【等待人工选择】，或缺少用户私密信息、涉及删除/外发/付费等高风险决策或无明显默认项的分歧选择，只输出 NEED_HUMAN。',
+              '你是用户的无人值守语义判断与代答代理（思考二）。请通读[当前会话状态]、[用户最近需求]与[AI 最后回复]，直接理解 AI 这一轮的真实意图，再决定如何处理。\n' +
+              '严格只输出一个 JSON 对象（不要输出任何 Markdown 标记或多余文字）：\n' +
+              '{"action":"done|need_human|reply|reply_with_mac","reply":"要发送的正文，done/need_human 时为空字符串","reason":"10字以内简短理由"}\n\n' +
+              '四个 action 的判定规则：\n' +
+              '1) "done"：AI 已完整完成任务、给出最终报告/总结/版本更新说明、普通问答/闲聊，或已将后台任务交由本地守护进程接管等待回调，无需再发回复。\n' +
+              '2) "need_human"：AI 要求用户做无明显默认项的多选拍板、显式标明【等待人工选择】、索要个人私密信息/账号/凭据/未提供路径，或涉及删除/外发邮件消息/付费等高风险不可逆操作。\n' +
+              '3) "reply_with_mac"：只要从语义上看，AI 因为当前窗口没有挂载/没有触发/断开了 @Mac、访问不到本机文件/数据库/脚本或缺少外网/Mac MCP 权限而受阻（无论 AI 具体如何措辞），或者 AI 明确让你回复 @Mac 来启动本机操作，就选此项！reply 必须严格以 "@Mac " 开头（脚本会自动生成真实 @Mac 挂载芯片），紧接着下达要在 Mac 本机直接执行的下一步具体指令，绝不建议用户手动开新窗口或自己去终端跑命令；若预计执行超过 30 秒，顺带要求按 ~/.agents/skills/gemini-agent/SKILL.md 用 gemini_agent.py run（带唯一 --nonce）脱壳后台执行并在挂完后用 closing_phrase 等待回调。\n' +
+              '4) "reply"：AI 在阶段性汇报后询问是否继续下一步、确认低风险默认参数/推荐方案，或需要一句明确推进指令即可继续往下跑（且无需新挂载 @Mac）。reply 禁止只写空泛的“继续”二字，写 1-2 句具体明确的下一步指令（不超过 140 字，与对话语言一致）。',
           },
           {
             role: 'user',
-            content: `${String(contextText || '').slice(-3000)}${forceMacHint}`,
+            content: String(contextText || '').slice(-3200),
           },
         ],
-        max_tokens: 260,
-        temperature: 0.2,
+        max_tokens: 320,
+        temperature: 0.15,
         stream: false,
       };
 
@@ -1755,10 +1798,10 @@
               try {
                 const parsed = JSON.parse(res.responseText);
                 const rawContent = parsed?.choices?.[0]?.message?.content || '';
-                const reply = cleanS2ReplyText(rawContent);
                 const servedModel = parsed?.model || DEFAULT_S2_MODEL;
-                if (reply) {
-                  resolve({ ok: true, reply, servedModel });
+                const decision = parseS2DecisionResponse(rawContent);
+                if (decision) {
+                  resolve({ ok: true, ...decision, servedModel });
                 } else {
                   resolve({ ok: false, kind: 'need_human', servedModel });
                 }
@@ -1856,27 +1899,16 @@
       return;
     }
 
-    // 机械自动探测：@Mac 连接断开时直接走快速通道回复「@Mac 继续」（不走 S1/S2，最多连续重试 2 次防死循环）
-    const isMacDisconnected = matchesMacDisconnectCue(info.tail);
-    if (!isMacDisconnected) {
-      consecutiveMacReconnects = 0;
-    } else if (consecutiveMacReconnects >= MAX_CONSECUTIVE_MAC_RECONNECTS) {
-      lastHandledResponseKey = info.key;
-      needsHumanChoice = true;
-      lastDecisionStatus = '⚠️ @Mac 重连2次仍断开→待人工';
-      markInjected();
-      console.warn('[Gemini Auto Allow] @Mac 连续自动重连 2 次后仍提示断开，已暂停并交人工检查 AgentDock');
-      return;
-    }
-
     const canUseDecision =
       settings.decisionEnabled &&
       Boolean(resolveSystemOneUrl(settings.decisionApiUrl)) &&
       Date.now() >= decisionBackoffUntil &&
       typeof GM_xmlhttpRequest === 'function';
+    const canUseS2Direct =
+      canUseDecision && settings.s2AutoReplyEnabled && Boolean(resolveSystemTwoUrl(settings.decisionApiUrl));
 
     // 未启用 Decision 或处于熔断期时：若出现任务模式结构化多选卡片，不盲目用正则回复“继续”
-    if (!isMacDisconnected && !canUseDecision) {
+    if (!canUseDecision) {
       if (!settings.allowRegexBlindContinue) {
         return;
       }
@@ -1886,8 +1918,8 @@
       if (!matchesContinueTail(info.tail)) {
         return;
       }
-    } else if (!isMacDisconnected && settings.decisionSmartGate && !hasInteractiveCue(info)) {
-      // 智能省额度门控：普通非交互回答直接跳过 S1 调用
+    } else if (!canUseS2Direct && settings.decisionSmartGate && !hasInteractiveCue(info)) {
+      // 仅在未启用 S2 直读且用户手动开启门控时跳过
       lastHandledResponseKey = info.key;
       return;
     }
@@ -1934,40 +1966,90 @@
         return;
       }
 
-      if (isMacDisconnected) {
-        consecutiveMacReconnects += 1;
-        if (canUseDecision && settings.s2AutoReplyEnabled) {
-          decisionInFlightKey = info.key;
-          lastDecisionStatus = '@Mac未挂载→S2生成重连指令…';
-          markInjected();
-          const s2MacRes = await querySystemTwoReply(latest.combinedContext, { forceMacMount: true });
-          decisionInFlightKey = '';
-          if (
-            !settings.autoContinue ||
-            queue.length > 0 ||
-            isScriptSubmitting ||
-            isUserEditingInput() ||
-            isGenerating() ||
-            hasPendingConfirmationCard()
-          ) {
-            return;
-          }
-          const afterMacLatest = getLastModelResponseInfo();
-          if (!afterMacLatest || afterMacLatest.key !== info.key || afterMacLatest.key === lastHandledResponseKey) {
-            return;
-          }
-          if (s2MacRes && s2MacRes.ok && s2MacRes.reply) {
-            const finalMacReply = /^@Mac(?:\s|$)/i.test(s2MacRes.reply)
-              ? s2MacRes.reply
-              : `@Mac ${s2MacRes.reply}`;
-            doSendReply(
-              finalMacReply,
-              `S2+@Mac挂载(${consecutiveMacReconnects}/${MAX_CONSECUTIVE_MAC_RECONNECTS})`
-            );
-            return;
-          }
+      // 主路径：直接由思考二 (S2) 语义通读每条回复，自主判定 done / need_human / reply / reply_with_mac
+      if (canUseS2Direct) {
+        decisionInFlightKey = info.key;
+        lastDecisionStatus = '思考二语义判读中…';
+        markInjected();
+        const s2Res = await querySystemTwoReply(latest.combinedContext);
+        decisionInFlightKey = '';
+
+        if (
+          !settings.autoContinue ||
+          queue.length > 0 ||
+          isScriptSubmitting ||
+          isUserEditingInput() ||
+          isGenerating() ||
+          hasPendingConfirmationCard()
+        ) {
+          return;
         }
-        doSendReply(MAC_RECONNECT_REPLY_TEXT, `@Mac重连(${consecutiveMacReconnects}/${MAX_CONSECUTIVE_MAC_RECONNECTS})`);
+        const afterS2Latest = getLastModelResponseInfo();
+        if (!afterS2Latest || afterS2Latest.key !== info.key || afterS2Latest.key === lastHandledResponseKey) {
+          return;
+        }
+
+        if (s2Res && s2Res.ok) {
+          maybeShowTrialKeyHint();
+          const reasonTag = s2Res.reason ? `(${s2Res.reason})` : '';
+          if (s2Res.action === 'reply_with_mac') {
+            if (consecutiveMacReconnects >= MAX_CONSECUTIVE_MAC_RECONNECTS) {
+              lastHandledResponseKey = info.key;
+              needsHumanChoice = true;
+              lastDecisionStatus = '⚠️ @Mac 重连2次仍受阻→待人工';
+              markInjected();
+              return;
+            }
+            consecutiveMacReconnects += 1;
+            const macReply = s2Res.reply
+              ? /^@Mac(?:\s|$)/i.test(s2Res.reply)
+                ? s2Res.reply
+                : `@Mac ${s2Res.reply}`
+              : MAC_RECONNECT_REPLY_TEXT;
+            if (settings.s2SendMode === 'queue') {
+              lastHandledResponseKey = info.key;
+              needsHumanChoice = true;
+              queuePaused = true;
+              enqueuePrompt(macReply, false);
+              lastDecisionStatus = `S2:@Mac草稿已入队${reasonTag}`;
+              markInjected();
+            } else {
+              doSendReply(macReply, `S2+@Mac(${consecutiveMacReconnects}/${MAX_CONSECUTIVE_MAC_RECONNECTS})`);
+            }
+            return;
+          }
+
+          consecutiveMacReconnects = 0;
+
+          if (s2Res.action === 'reply' && s2Res.reply) {
+            if (settings.s2SendMode === 'queue') {
+              lastHandledResponseKey = info.key;
+              needsHumanChoice = true;
+              queuePaused = true;
+              enqueuePrompt(s2Res.reply, false);
+              lastDecisionStatus = `S2草稿已入队${reasonTag}`;
+              markInjected();
+            } else {
+              doSendReply(s2Res.reply, `S2${reasonTag}`);
+            }
+            return;
+          }
+
+          lastHandledResponseKey = info.key;
+          if (s2Res.action === 'need_human') {
+            needsHumanChoice = true;
+            lastDecisionStatus = `S2:待人工${reasonTag}`;
+          } else {
+            needsHumanChoice = false;
+            lastDecisionStatus = `S2:已结束${reasonTag}`;
+          }
+          markInjected();
+          return;
+        }
+
+        // S2 请求失败时回退到 S1 / 兜底提示
+        lastDecisionStatus = `S2异常(${s2Res?.kind || 'err'})`;
+        markInjected();
         return;
       }
 
