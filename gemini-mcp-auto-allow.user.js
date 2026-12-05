@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini MCP & Task Auto Always Allow (+ Prompt Queue & Multi-Tab)
 // @namespace    https://github.com/myh333777/gemini-auto-allow-userscript
-// @version      4.2.0
+// @version      4.2.1
 // @description  全能 Gemini 网页版增强助手：融合多账号 5小时/周度额度监控（右侧贴边双圆环进度条 + 点开看全部已登录账号 + 跨标签共享缓存智能刷新）；后台 Subagent 运行态精准识别（【🤖子代理N/M】）；S1 决策 + S2（vllm-sr/auto）精准代答；自动放行权限审批；空输入框点击弹出提示词菜单与词库管理；新对话默认切「任务」模式；回车消息排队与多标签总览。
 // @author       myh333777
 // @match        https://gemini.google.com/*
@@ -19,7 +19,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '4.2.0';
+  const SCRIPT_VERSION = '4.2.1';
   const STORAGE_SETTINGS_KEY = 'gemini_aa_settings_v3';
   const STORAGE_QUEUE_PREFIX = 'gemini_aa_queue_v3:';
   const STORAGE_OPENED_FLAGS_KEY = 'gemini_aa_opened_flags_v3';
@@ -1425,20 +1425,32 @@
     });
   }
 
+  function stripQuotedAndCodeSnippets(text) {
+    return String(text || '')
+      .replace(/```[\s\S]*?```/g, ' ')
+      .replace(/`[^`\n]+`/g, ' ')
+      .replace(/[「『“"][^」』”"\n]{2,220}[」』”"]/g, ' ');
+  }
+
   function matchesMacDisconnectCue(tail) {
     if (!tail) {
       return false;
     }
+    // 排除更新日志/已完成汇报中引用旧报错文案的误触发
+    if (/(?:已推送至\s*GitHub|已更新并推送|检查更新.*刷新页面|本次.*升级|本次更新)/i.test(tail)) {
+      return false;
+    }
+    const cleaned = stripQuotedAndCodeSnippets(tail);
     const mentionsMac =
       /@Mac|Mac\s*MCP|Mac\s*本地|本机\s*Mac|AgentDock|本地桥接|Mac\s*连接|连接[^\n。]{0,8}Mac|读写[^\n。]{0,8}Mac|挂载[^\n。]{0,12}Mac/i.test(
-        tail
+        cleaned
       );
     if (!mentionsMac) {
       return false;
     }
     const saysDisconnected =
       /(?:没有挂载|尚未挂载|没挂载|未挂载|缺少[^\n。]{0,12}Mac|已断开|断开了|暂时断开|连接中断|未连接|连接丢失|连接失败|掉线|重新挂载|重连\s*@?Mac|重新连接|在挂载了[^\n。]{0,12}Mac|请(?:先)?(?:确认|重连|重新挂载)|无法直接(?:读写|访问|修改|执行|连接)|云端沙盒关闭了外网|not\s+connected|disconnected|offline|reconnect)/i.test(
-        tail
+        cleaned
       );
     return saysDisconnected;
   }
@@ -1447,8 +1459,9 @@
     if (!tail) {
       return false;
     }
+    const cleaned = stripQuotedAndCodeSnippets(tail);
     return /(?:后台任务\s*[A-Za-z0-9_-]*\s*已交由本地守护进程接管|已交由本地守护进程接管|当前暂停等待回调|等待本地守护进程回调|等待后台(?:任务)?回调|本地守护进程(?:正在)?(?:接管|监听|托管)[\s\S]{0,40}(?:暂停|等待回调|无需继续))/i.test(
-      tail
+      cleaned
     );
   }
 
