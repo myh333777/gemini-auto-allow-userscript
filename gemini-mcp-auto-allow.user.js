@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini MCP & Task Auto Always Allow (+ Prompt Queue & Multi-Tab)
 // @namespace    https://github.com/myh333777/gemini-auto-allow-userscript
-// @version      4.1.2
+// @version      4.1.3
 // @description  全能 Gemini 网页版增强助手：融合多账号 5小时/周度额度监控（右侧贴边双圆环进度条 + 点开看全部已登录账号 + 跨标签共享缓存智能刷新）；后台 Subagent 运行态精准识别（【🤖子代理N/M】）；S1 决策 + S2（vllm-sr/auto）精准代答；自动放行权限审批；空输入框点击弹出提示词菜单与词库管理；新对话默认切「任务」模式；回车消息排队与多标签总览。
 // @author       myh333777
 // @match        https://gemini.google.com/*
@@ -19,7 +19,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '4.1.2';
+  const SCRIPT_VERSION = '4.1.3';
   const STORAGE_SETTINGS_KEY = 'gemini_aa_settings_v3';
   const STORAGE_QUEUE_PREFIX = 'gemini_aa_queue_v3:';
   const STORAGE_OPENED_FLAGS_KEY = 'gemini_aa_opened_flags_v3';
@@ -255,6 +255,7 @@
   let taskModeAppliedForSession = false;
   let lastUserInputAt = 0;
   let lastAutoApproveClickAt = 0;
+  let lastAutoApproveRespCount = 0;
   let lastBadgeRenderKey = '';
   let wasGeneratingInThisTab = false;
   let hasCompletedReply = false;
@@ -970,6 +971,7 @@
         triggerClick(targetButton);
         clickCount += 1;
         lastAutoApproveClickAt = Date.now();
+        lastAutoApproveRespCount = document.querySelectorAll('model-response').length;
         markInjected();
         console.info(
           `[Gemini Auto Allow] 已自动点击「${label}」（第 ${state.attempts} 次尝试，${document.hidden ? '后台' : '前台'}）`
@@ -1003,11 +1005,18 @@
     }
 
     const responses = [...document.querySelectorAll('model-response')];
+    // 若审批后已产出新回复，或当前已进入 gemini-agent 后台等待/托管态，立即终止兜底补发，防止二次发「允许」把前端打死
+    if (responses.length > lastAutoApproveRespCount || isLastReplyDaemonBackgroundWait()) {
+      lastAutoApproveClickAt = 0;
+      return;
+    }
     const lastResp = responses.length > 0 ? responses[responses.length - 1] : null;
-    // 任务模式中审批横幅/卡片可能挂在 model-response 外部，全局兜底查找
-    const globalCards = [...document.querySelectorAll(PRIMARY_CARD_SELECTOR)].filter(
-      (el) => !el.closest('#gemini-aa-root') && isElementVisible(el)
-    );
+    // 任务模式中审批横幅/卡片可能挂在 model-response 外部，仅匹配最新回复内或非旧回复的全局卡片
+    const globalCards = [...document.querySelectorAll(PRIMARY_CARD_SELECTOR)].filter((el) => {
+      if (el.closest('#gemini-aa-root') || !isElementVisible(el)) return false;
+      const ownerResp = el.closest('model-response');
+      return !ownerResp || ownerResp === lastResp;
+    });
     const card =
       (lastResp && lastResp.querySelector(PRIMARY_CARD_SELECTOR)) ||
       (globalCards.length > 0 ? globalCards[globalCards.length - 1] : null);
@@ -1432,7 +1441,14 @@
     return /【等待人工选择】|请回复序号[，,]?\s*当前暂停等待/i.test(tail);
   }
 
+  function isGeminiAgentManagedTab() {
+    return Boolean(document.documentElement && document.documentElement.dataset && document.documentElement.dataset.gaManaged);
+  }
+
   function isLastReplyDaemonBackgroundWait() {
+    if (isGeminiAgentManagedTab()) {
+      return true;
+    }
     const responses = document.querySelectorAll('model-response');
     if (!responses.length) {
       return false;
@@ -1781,7 +1797,7 @@
     }
 
     // gemini-agent 协议硬拦截：后台守护接管 / 显式等待人工选择，直接跳过 S1/S2 绝不自动回复
-    if (matchesDaemonBackgroundWait(info.tail)) {
+    if (isGeminiAgentManagedTab() || matchesDaemonBackgroundWait(info.tail)) {
       lastHandledResponseKey = info.key;
       needsHumanChoice = false;
       consecutiveMacReconnects = 0;
