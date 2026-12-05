@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini MCP & Task Auto Always Allow (+ Prompt Queue & Multi-Tab)
 // @namespace    https://github.com/myh333777/gemini-auto-allow-userscript
-// @version      4.2.1
+// @version      4.2.2
 // @description  全能 Gemini 网页版增强助手：融合多账号 5小时/周度额度监控（右侧贴边双圆环进度条 + 点开看全部已登录账号 + 跨标签共享缓存智能刷新）；后台 Subagent 运行态精准识别（【🤖子代理N/M】）；S1 决策 + S2（vllm-sr/auto）精准代答；自动放行权限审批；空输入框点击弹出提示词菜单与词库管理；新对话默认切「任务」模式；回车消息排队与多标签总览。
 // @author       myh333777
 // @match        https://gemini.google.com/*
@@ -19,7 +19,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '4.2.1';
+  const SCRIPT_VERSION = '4.2.2';
   const STORAGE_SETTINGS_KEY = 'gemini_aa_settings_v3';
   const STORAGE_QUEUE_PREFIX = 'gemini_aa_queue_v3:';
   const STORAGE_OPENED_FLAGS_KEY = 'gemini_aa_opened_flags_v3';
@@ -1449,7 +1449,7 @@
       return false;
     }
     const saysDisconnected =
-      /(?:没有挂载|尚未挂载|没挂载|未挂载|缺少[^\n。]{0,12}Mac|已断开|断开了|暂时断开|连接中断|未连接|连接丢失|连接失败|掉线|重新挂载|重连\s*@?Mac|重新连接|在挂载了[^\n。]{0,12}Mac|请(?:先)?(?:确认|重连|重新挂载)|无法直接(?:读写|访问|修改|执行|连接)|云端沙盒关闭了外网|not\s+connected|disconnected|offline|reconnect)/i.test(
+      /(?:没有挂载|尚未挂载|没挂载|未挂载|没有触发\s*@?Mac|未触发\s*@?Mac|没触发\s*@?Mac|缺少[^\n。]{0,12}Mac|已断开|断开了|暂时断开|连接中断|未连接|连接丢失|连接失败|掉线|重新挂载|重连\s*@?Mac|重新连接|在挂载了[^\n。]{0,12}Mac|(?:回复|直接回|回一句|下一句(?:回复|发)|发送|输入)\s*@Mac|请(?:先)?(?:确认|重连|重新挂载)|(?:暂时)?(?:访问不到|连不上|读不到|调不到|操作不到)|无法直接(?:读写|访问|修改|执行|连接)|云端沙盒关闭了外网|not\s+connected|disconnected|offline|reconnect)/i.test(
         cleaned
       );
     return saysDisconnected;
@@ -1491,7 +1491,7 @@
   }
 
   const INTERACTIVE_CUE_PATTERN =
-    /[？?]|(?:是否|要不要|需要我|请确认|请回复|请选择|倾向哪个|哪一种|方案\s*[A-Da-d1-4]|继续|下一步|proceed|continue|confirm|choose|which\s+option|would\s+you\s+like|let\s+me\s+know)/i;
+    /[？?]|(?:是否|要不要|需要我|请确认|请回复|回复|直接回|请选择|倾向哪个|哪一种|方案\s*[A-Da-d1-4]|继续|下一步|告诉我|@Mac|proceed|continue|confirm|choose|which\s+option|would\s+you\s+like|let\s+me\s+know)/i;
 
   function hasInteractiveCue(info) {
     if (!info) {
