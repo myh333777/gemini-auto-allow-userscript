@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini MCP & Task Auto Always Allow (+ Prompt Queue & Multi-Tab)
 // @namespace    https://github.com/myh333777/gemini-auto-allow-userscript
-// @version      4.1.3
+// @version      4.2.0
 // @description  全能 Gemini 网页版增强助手：融合多账号 5小时/周度额度监控（右侧贴边双圆环进度条 + 点开看全部已登录账号 + 跨标签共享缓存智能刷新）；后台 Subagent 运行态精准识别（【🤖子代理N/M】）；S1 决策 + S2（vllm-sr/auto）精准代答；自动放行权限审批；空输入框点击弹出提示词菜单与词库管理；新对话默认切「任务」模式；回车消息排队与多标签总览。
 // @author       myh333777
 // @match        https://gemini.google.com/*
@@ -19,7 +19,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '4.1.3';
+  const SCRIPT_VERSION = '4.2.0';
   const STORAGE_SETTINGS_KEY = 'gemini_aa_settings_v3';
   const STORAGE_QUEUE_PREFIX = 'gemini_aa_queue_v3:';
   const STORAGE_OPENED_FLAGS_KEY = 'gemini_aa_opened_flags_v3';
@@ -1323,6 +1323,20 @@
     return recent.join('\n---\n').slice(-maxChars);
   }
 
+  function didLastUserQueryHaveMacChip() {
+    const queries = [...document.querySelectorAll('user-query')];
+    if (queries.length === 0) {
+      return false;
+    }
+    const lastQ = queries[queries.length - 1];
+    const chips = [...lastQ.querySelectorAll('[data-at-mention-chip="true"]')];
+    return chips.some((c) => {
+      const label = normalizeText(c);
+      const tool = c.getAttribute('data-mention-tool-name') || '';
+      return /^Mac$/i.test(label) || /custom_mcp__/i.test(tool);
+    });
+  }
+
   function getVisibleQuestionCardText() {
     const mainArea =
       document.querySelector('chat-window') ||
@@ -1373,7 +1387,9 @@
     }
     const tail = fullText.slice(-1500);
     const userContext = getRecentUserContext(600);
+    const lastUserHasMacChip = didLastUserQueryHaveMacChip();
     const parts = [];
+    parts.push(`[当前会话状态]\n上一轮用户消息是否已挂载 @Mac 芯片：${lastUserHasMacChip ? '是' : '否'}`);
     if (userContext) {
       parts.push(`[用户最近需求]\n${userContext}`);
     }
@@ -1414,12 +1430,14 @@
       return false;
     }
     const mentionsMac =
-      /@Mac|Mac\s*MCP|Mac\s*本地|本机\s*Mac|AgentDock|本地桥接|Mac\s*连接/i.test(tail);
+      /@Mac|Mac\s*MCP|Mac\s*本地|本机\s*Mac|AgentDock|本地桥接|Mac\s*连接|连接[^\n。]{0,8}Mac|读写[^\n。]{0,8}Mac|挂载[^\n。]{0,12}Mac/i.test(
+        tail
+      );
     if (!mentionsMac) {
       return false;
     }
     const saysDisconnected =
-      /(?:已断开|断开了|暂时断开|连接中断|未连接|连接丢失|连接失败|掉线|未挂载|重新挂载|重连\s*@?Mac|重新连接|请(?:先)?(?:确认|重连|重新挂载)|无法直接(?:读写|访问|修改|执行)|not\s+connected|disconnected|offline|reconnect)/i.test(
+      /(?:没有挂载|尚未挂载|没挂载|未挂载|缺少[^\n。]{0,12}Mac|已断开|断开了|暂时断开|连接中断|未连接|连接丢失|连接失败|掉线|重新挂载|重连\s*@?Mac|重新连接|在挂载了[^\n。]{0,12}Mac|请(?:先)?(?:确认|重连|重新挂载)|无法直接(?:读写|访问|修改|执行|连接)|云端沙盒关闭了外网|not\s+connected|disconnected|offline|reconnect)/i.test(
         tail
       );
     return saysDisconnected;
@@ -1540,11 +1558,11 @@
             auto_continue:
               '模型只是在阶段性汇报后询问是否继续下一步、确认按原计划推进，没有要求用户做多选决策或补充新信息，直接回复继续即可',
             auto_reply_s2:
-              '模型提出了低风险的轻量细节确认、默认参数确认，或给出了明确推荐方案询问是否采用，可由助手结合用户需求生成一句简洁恰当的回复直接推进',
+              '模型提出了低风险的轻量细节确认、默认参数确认、给出了明确推荐方案询问是否采用，或提示当前窗口未挂载/断开了 @Mac（缺少本机 Mac MCP / 云端沙盒无外网无法执行），可由助手结合用户需求生成一句简洁恰当的回复（必要时以 @Mac 开头自动挂载本机工具）直接推进',
             need_human:
               '模型给出了无明显默认项的多选决策、索要个人私密信息/账号/凭据/路径、涉及删除/外发/付费等高风险操作，或遇到报错需要人工拍板',
             done_no_reply:
-              '任务已经完整结束或只是普通回答/总结，不需要回复继续',
+              '任务已经完整结束、只是普通回答/总结，或已将后台任务交由 gemini-agent 本地守护进程接管等待回调，不需要回复继续',
           },
         },
         is_high_risk: {
@@ -1667,7 +1685,7 @@
     return text.slice(0, 240);
   }
 
-  function querySystemTwoReply(contextText) {
+  function querySystemTwoReply(contextText, options = {}) {
     return new Promise((resolve) => {
       const url = resolveSystemTwoUrl(settings.decisionApiUrl);
       if (!settings.decisionEnabled || !settings.s2AutoReplyEnabled || !url) {
@@ -1685,20 +1703,29 @@
         headers.Authorization = `Bearer ${key}`;
       }
 
+      const forceMacHint = options.forceMacMount
+        ? '\n\n[强制诊断] 系统已检测到当前窗口未挂载或断开了 @Mac：你的回复必须严格以 "@Mac " 开头（用于自动触发本机 Mac 工具挂载），紧接着直接下达要在 Mac 本机执行的下一步具体指令。'
+        : '';
+
       const payload = {
         model: DEFAULT_S2_MODEL,
         messages: [
           {
             role: 'system',
             content:
-              '你是用户的无人值守代理回复助手。请结合[用户最近需求]与[AI 最后回复]，代替用户写一句具体、明确、能直接推进下一步的指令回复。严格遵守：1) 禁止只回复空泛的“继续”二字——必须明确指出要执行的下一步动作、采纳的具体推荐方案或验收要求（例如“按推荐方案直接修改并跑验证，完成后汇报结果”）；2) 仅输出要发送的正文，不要加引号、前缀或解释；3) 控制在 1-2 句话（不超过 100 字），与对话语言一致；4) 如果缺少用户私密信息、涉及删除/外发/付费等高风险决策，或存在无明显默认项的分歧选择，只输出 NEED_HUMAN。',
+              '你是用户的无人值守代理回复助手。请结合[当前会话状态]、[用户最近需求]与[AI 最后回复]，代替用户写一句具体、明确、能直接推进下一步的指令回复。严格遵守：\n' +
+              '1) 禁止只回复空泛的“继续”二字——必须明确指出要执行的下一步动作、采纳的具体推荐方案或验收要求；\n' +
+              '2) 【@Mac 自动挂载规则】如果 AI 提到当前窗口没有挂载/断开了 @Mac、缺少 Mac MCP/本地工具/外网权限，或[当前会话状态]显示未挂载 @Mac 且下一步需要操作本机文件/终端/脚本/本地技能（如 enpaper/cnpaper/本地库），你的回复必须严格以 "@Mac " 开头（脚本会自动将其转为真实 @Mac 挂载芯片），并直接指令 AI 在本机执行下一步，不要建议用户另开窗口或手动去终端复制运行；\n' +
+              '3) 【gemini-agent 协同规则】若下一步在本机执行的是耗时超过 30 秒的长任务（如批量抓论文/同步数据库/跑回归或训练/长循环脚本），请在回复中顺带要求按 ~/.agents/skills/gemini-agent/SKILL.md 规范用 gemini_agent.py run（带唯一 --nonce）脱壳到后台执行，挂完后输出 closing_phrase 暂停等待回调；\n' +
+              '4) 仅输出要发送的正文，不要加引号、前缀或解释，控制在 1-2 句话（不超过 140 字），与对话语言一致；\n' +
+              '5) 如果 AI 已进入本地守护进程等待回调、显式要求【等待人工选择】，或缺少用户私密信息、涉及删除/外发/付费等高风险决策或无明显默认项的分歧选择，只输出 NEED_HUMAN。',
           },
           {
             role: 'user',
-            content: String(contextText || '').slice(-3000),
+            content: `${String(contextText || '').slice(-3000)}${forceMacHint}`,
           },
         ],
-        max_tokens: 200,
+        max_tokens: 260,
         temperature: 0.2,
         stream: false,
       };
@@ -1896,6 +1923,37 @@
 
       if (isMacDisconnected) {
         consecutiveMacReconnects += 1;
+        if (canUseDecision && settings.s2AutoReplyEnabled) {
+          decisionInFlightKey = info.key;
+          lastDecisionStatus = '@Mac未挂载→S2生成重连指令…';
+          markInjected();
+          const s2MacRes = await querySystemTwoReply(latest.combinedContext, { forceMacMount: true });
+          decisionInFlightKey = '';
+          if (
+            !settings.autoContinue ||
+            queue.length > 0 ||
+            isScriptSubmitting ||
+            isUserEditingInput() ||
+            isGenerating() ||
+            hasPendingConfirmationCard()
+          ) {
+            return;
+          }
+          const afterMacLatest = getLastModelResponseInfo();
+          if (!afterMacLatest || afterMacLatest.key !== info.key || afterMacLatest.key === lastHandledResponseKey) {
+            return;
+          }
+          if (s2MacRes && s2MacRes.ok && s2MacRes.reply) {
+            const finalMacReply = /^@Mac(?:\s|$)/i.test(s2MacRes.reply)
+              ? s2MacRes.reply
+              : `@Mac ${s2MacRes.reply}`;
+            doSendReply(
+              finalMacReply,
+              `S2+@Mac挂载(${consecutiveMacReconnects}/${MAX_CONSECUTIVE_MAC_RECONNECTS})`
+            );
+            return;
+          }
+        }
         doSendReply(MAC_RECONNECT_REPLY_TEXT, `@Mac重连(${consecutiveMacReconnects}/${MAX_CONSECUTIVE_MAC_RECONNECTS})`);
         return;
       }
