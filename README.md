@@ -5,16 +5,24 @@
 </p>
 
 <p align="center">
-  <a href="https://raw.githubusercontent.com/myh333777/gemini-auto-allow-userscript/main/gemini-mcp-auto-allow.user.js"><img src="https://img.shields.io/badge/%E4%B8%80%E9%94%AE%E5%AE%89%E8%A3%85_Userscript-v4.0.0-2B5B84?style=for-the-badge&amp;logo=tampermonkey&amp;logoColor=white" alt="一键安装 Userscript v4.0.0"></a>
+  <a href="https://raw.githubusercontent.com/myh333777/gemini-auto-allow-userscript/main/gemini-mcp-auto-allow.user.js"><img src="https://img.shields.io/badge/%E4%B8%80%E9%94%AE%E5%AE%89%E8%A3%85_Userscript-v5.0.0-2B5B84?style=for-the-badge&amp;logo=tampermonkey&amp;logoColor=white" alt="一键安装 Userscript v5.0.0"></a>
 </p>
 
 <p align="center">
-  <a href="https://raw.githubusercontent.com/myh333777/gemini-auto-allow-userscript/main/gemini-mcp-auto-allow.user.js"><img src="https://img.shields.io/badge/Version-v4.0.0-3776AB?style=flat-square" alt="Version v4.0.0"></a>
+  <a href="https://raw.githubusercontent.com/myh333777/gemini-auto-allow-userscript/main/gemini-mcp-auto-allow.user.js"><img src="https://img.shields.io/badge/Version-v5.0.0-3776AB?style=flat-square" alt="Version v5.0.0"></a>
   <img src="https://img.shields.io/badge/Target-gemini.google.com-4B5563?style=flat-square" alt="Target gemini.google.com">
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-22C55E?style=flat-square" alt="License: MIT"></a>
 </p>
 
-## 核心功能（v4.0.0）
+## 核心功能（v5.0.0）
+
+- **v5.0.0 独立网页版全面升级（零本地服务依赖）**：
+  - **`//` 快捷项目与路径库**：在输入框开头或空格后输入 `//` 加关键词即可模糊搜索本地保存的常用项目路径，按 `Enter`/`Tab` 精确替换并附上可配置前缀（默认 `项目路径:`）；支持批量粘贴多行路径自动提取目录名、JSON 导入导出，且输入 `https://` 网址时不会误触发。
+  - **多账号订阅分级（Pro / Ultra / 普通）+ 限额熔断与推荐切号**：自动识别 `✦ ULTRA`、`✦ PRO` 与普通账号，整张账号卡片点击即可新开对应 `/u/N/app` 对话；当页面出现用量限额提示时，自动暂停续跑与队列派发防死循环，标题切为 `【🚫限额】`，并在面板顶部推荐余量最足的账号一键切换。
+  - **假小旗 24 小时静默 + 空任务过滤**：自动过滤新建任务但未发首条消息的空占位会话（`Awaiting Task Details` / `等待任务详情`）；后台打开 8 秒仍无任何审批或生成动作时自动写入 24 小时静默名单（支持在控制台「更多设置」里一键清空），彻底根治反复重开又关闭。
+  - **纯推广弹窗自动 Esc 放行 & 防双开护栏**：自动关闭不含输入框与权限/限额提示的非交互推广弹窗；脚本入口增加双注入互斥检测，避免重复实例打架。
+  - **`{{mcp}}` 自由配置与芯片注入加固**：可在提示词选单顶部随时修改自己的 `@MCP` 名称（如 `@Mac` / `@mac3` / `@Win`），模板自动替换；发送 `@MCP` 指令时增加下拉芯片短轮询加固，并支持非 ASCII 字符名字。
+  - **高低频扫描省 CPU & 多标签账号总览**：将侧边栏巡检、紧凑主题与自动关标签降频到 1.5 秒，移除对高频 `style` 属性的监听；多标签总览同步展示每个标签的 `[u/N]` 账号槽位、子代理进度、待选择与限额状态。
 
 - **v4.0.0 融合多账号 5小时/周度额度监控（右侧双圆环进度条）**：
   - **贴边双圆环进度条**：右侧极简竖条新增「5小时额度」与「周度额度」两个矢量 SVG 圆环进度条（中间直显当前账号百分比，绿/蓝/黄/红动态变色，悬停看精准重置倒计时）。

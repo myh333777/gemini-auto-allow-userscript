@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Gemini MCP & Task Auto Always Allow (+ Prompt Queue & Multi-Tab)
 // @namespace    https://github.com/myh333777/gemini-auto-allow-userscript
-// @version      4.3.0
-// @description  全能 Gemini 网页版增强助手：融合多账号 5小时/周度额度监控（右侧贴边双圆环进度条 + 点开看全部已登录账号 + 跨标签共享缓存智能刷新）；后台 Subagent 运行态精准识别（【🤖子代理N/M】）；S1 决策 + S2（vllm-sr/auto）精准代答；自动放行权限审批；空输入框点击弹出提示词菜单与词库管理；新对话默认切「任务」模式；回车消息排队与多标签总览。
+// @version      5.0.0
+// @description  全能 Gemini 网页版增强助手：多账号 5小时/周度额度监控（Free/Pro/Ultra 精准识别 + 限额自动熔断推荐切号 + 一键新开对话）；// 快捷项目路径库（纯本地模糊检索与一键插入）；假小旗 24 小时持久静默与空任务过滤；纯推广弹窗自动 Esc 放行；可配置 {{mcp}} 芯片加固；S1+S2（vllm-sr/auto）精准代答；自动放行权限审批；空输入框弹出提示词菜单；新对话默认切「任务」模式；回车消息排队与多标签总览。
 // @author       myh333777
 // @match        https://gemini.google.com/*
 // @homepageURL  https://github.com/myh333777/gemini-auto-allow-userscript
@@ -19,12 +19,27 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '4.3.0';
+  const SCRIPT_VERSION = '5.0.0';
+
+  // 双注入防冲突护栏（避免与扩展或重复脚本同时运行造成双份浮窗与抢发）
+  if (
+    (document.documentElement && document.documentElement.dataset && document.documentElement.dataset.geminiAutoAllowLoaded) ||
+    document.getElementById('gemini-aa-root')
+  ) {
+    console.info('[Gemini Auto Allow] 检测到已有实例运行，跳过重复注入');
+    return;
+  }
+  if (document.documentElement && document.documentElement.dataset) {
+    document.documentElement.dataset.geminiAutoAllowLoaded = SCRIPT_VERSION;
+  }
+
   const STORAGE_SETTINGS_KEY = 'gemini_aa_settings_v3';
   const STORAGE_QUEUE_PREFIX = 'gemini_aa_queue_v3:';
   const STORAGE_OPENED_FLAGS_KEY = 'gemini_aa_opened_flags_v3';
+  const STORAGE_MUTED_FLAGS_KEY = 'gemini_aa_muted_flags_v1';
   const STORAGE_UI_POS_KEY = 'gemini_aa_ui_pos_v3';
   const STORAGE_PROMPTS_KEY = 'gemini_aa_prompts_v1';
+  const STORAGE_PROJECTS_KEY = 'gemini_aa_projects_v1';
   const STORAGE_TRIAL_HINT_KEY = 'gemini_aa_trial_key_hint_v1';
   const STORAGE_QUOTA_CACHE_KEY = 'gemini_aa_quota_cache_v1';
   const TAB_CHANNEL_NAME = 'gemini-auto-allow-v3-tabs';
@@ -45,6 +60,7 @@
   const STUCK_APPROVAL_SEND_DELAY_MS = 600;
   const SIDEBAR_OPEN_COOLDOWN_MS = 90000; // 同一待审批会话 90 秒内不重复后台打开
   const SIDEBAR_OPEN_GLOBAL_GAP_MS = 2500; // 两次自动打开标签之间至少间隔 2.5 秒
+  const SIDEBAR_MUTED_FLAG_TTL_MS = 24 * 60 * 60 * 1000; // 打开后无任何审批/生成动作的假小旗会话静默 24 小时（小旗消失或重新开始生成即自动解除）
   const AUTO_CLOSE_IDLE_MS = 15000; // 自动打开的任务标签在完工后持续空闲 15 秒即自动关闭
   const AUTO_CLOSE_NO_ACTION_GRACE_MS = 28000; // 若打开后一直无审批也无生成，28 秒后自动关闭
   const DECISION_TIMEOUT_MS = 4500; // Decision API 超时即回退默认正则
@@ -61,9 +77,15 @@
   const DEFAULT_TRIAL_VLLM_KEY = 'sk-vsr-st6mspw5AtlK7h6RZkPB4qBPAmf3VUY3fOahOgTPSqI';
   const GENERATING_HYSTERESIS_MS = 1200; // 工具调用间隙停止按钮短暂消失时不立刻翻空闲，消除界面/标题闪烁
   const SCAN_THROTTLE_MS = 120; // DOM 变动扫描节流，避免高频重绘抖动
+  const LOW_FREQ_SCAN_INTERVAL_MS = 1500; // 侧边栏巡检/主题/自动关标签低频节奏
   const QUOTA_CACHE_TTL_MS = 3 * 60 * 1000; // 多标签共享额度缓存 3 分钟（防滥用限频）
   const QUOTA_AUTO_REFRESH_MS = 3 * 60 * 1000; // 前台标签每 3 分钟仅刷新当前账号
   const QUOTA_MAX_ACCOUNT_SCAN = 10; // 动态探测 /u/0 ~ /u/9（连续 2 个未登录自动早停）
+  const SIDEBAR_EMPTY_TASK_TITLE_PATTERN =
+    /\b(?:Awaiting Task Details|Awaiting First Request)\b|(?:等待任务详情|等待首个请求)/i;
+  const QUOTA_BANNER_RE =
+    /已达到当前用量限额|已达到上限[\s·.。]*额度将于|任务功能将在.{1,30}再次使用|用量已达上限|reached your(?: current)? usage limit|usage limit[\s\S]{0,60}(?:reset|try again|upgrade)|quota exceeded/i;
+  const PROJECT_TRIGGER_RE = /(?:^|[\s\u00A0])(\/\/([^\s/]*))$/;
   // ================================================
 
   const DEFAULT_SETTINGS = {
@@ -86,9 +108,13 @@
     autoCloseHandledTab: true, // 自动打开的待审批标签在任务彻底跑完后自动关闭
     compactNarrowTheme: true, // 紧凑窄窗主题：收紧留白并在窄窗下保持侧边栏并排不收缩
     titleStatusEnabled: true,
-    promptMenuEnabled: true, // 双空格唤出自定义提示词快捷菜单
+    promptMenuEnabled: true, // 空输入框点击唤出自定义提示词快捷菜单
     autoTaskModeOnNewChat: true, // 打开新对话时默认自动切换到「任务」模式
     quotaMonitorEnabled: true, // 右侧边栏显示当前账号 5小时/周度额度圆环进度条，点击查看全部账号
+    mcpMentionName: 'Mac', // 提示词模板中 {{mcp}} 替换的目标 MCP 提及名（不含 @，如 Mac / mac3 / Local）
+    autoDismissAnnouncements: true, // 非交互纯推广/更新公告弹窗自动 Esc 关闭（绝不误关表单或审批框）
+    projectPickerEnabled: true, // 输入 `//` 触发快捷项目/路径库选择器
+    projectInsertPrefix: '项目路径:', // 选中项目路径时自动附加的前缀（可清空为纯路径）
   };
 
   function loadSettings() {
@@ -118,6 +144,15 @@
         if (merged.s2SendMode !== 'direct' && merged.s2SendMode !== 'queue') {
           merged.s2SendMode = 'direct';
         }
+        merged.mcpMentionName =
+          String(merged.mcpMentionName || 'Mac')
+            .trim()
+            .replace(/^@+/, '')
+            .replace(/\s+/g, '') || 'Mac';
+        merged.projectInsertPrefix =
+          merged.projectInsertPrefix === undefined || merged.projectInsertPrefix === null
+            ? '项目路径:'
+            : String(merged.projectInsertPrefix);
         return merged;
       }
     } catch (_) {
@@ -135,6 +170,34 @@
   }
 
   const settings = loadSettings();
+
+  function escapeRegExp(s) {
+    return String(s || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+
+  function normalizeMcpName(raw) {
+    const cleaned = String(raw || '')
+      .trim()
+      .replace(/^@+/, '')
+      .replace(/\s+/g, '');
+    return cleaned || 'Mac';
+  }
+
+  function getMcpMentionToken() {
+    return `@${normalizeMcpName(settings.mcpMentionName)}`;
+  }
+
+  function resolveMcpPlaceholders(text) {
+    const token = getMcpMentionToken();
+    const raw = String(text || '');
+    if (raw.includes('{{mcp}}')) {
+      return raw.replace(/\{\{mcp\}\}/g, token);
+    }
+    if (token !== '@Mac') {
+      return raw.replace(/@Mac(?![A-Za-z0-9_.-])/g, token);
+    }
+    return raw;
+  }
 
   // ==================== 审批选择器与文案规则 ====================
   const PRIMARY_CARD_SELECTOR =
@@ -217,6 +280,7 @@
   const peerTabs = new Map();
   let tabChannel = null;
   let basePageTitle = document.title || 'Gemini';
+  let lastAppliedTabTitle = '';
   let lastSidebarOpenAt = 0;
   let autoOpenedCount = 0;
   let sidebarCollapsedHint = false;
@@ -234,6 +298,7 @@
   let sawActivityInAutoTab = false;
   let autoTabIdleSince = 0;
   let autoTabCloseSent = false;
+  let autoTabNoActionMuted = false;
 
   // UI 节点引用
   let uiRoot = null;
@@ -268,6 +333,24 @@
   let lastRawGeneratingAt = 0;
   let scanThrottleTimer = null;
   let consecutiveMacReconnects = 0;
+  let cachedEditorEl = null;
+  let lastQuotaExhausted = false;
+  let lastQuotaBannerText = '';
+  let lastAnnouncementDismissAt = 0;
+
+  // // 快捷项目路径选择器状态（纯浏览器 localStorage 驱动）
+  let customProjects = [];
+  let projectPickerEl = null;
+  let projectPickerOpen = false;
+  let projectPickerQuery = '';
+  let projectPickerMatchToken = '';
+  let projectPickerActiveIdx = 0;
+  let projectPickerEditor = null;
+  let projectPickerComposing = false;
+  let projectManagerEl = null;
+  let projectManagerOpen = false;
+  let projectManagerEditingId = null;
+  let projectManagerSearch = '';
 
   // 多账号额度监控状态
   let quotaAccountsData = {};
@@ -391,6 +474,9 @@
   }
 
   function getEditor() {
+    if (cachedEditorEl && cachedEditorEl.isConnected && isElementVisible(cachedEditorEl)) {
+      return cachedEditorEl;
+    }
     const editorSelectors =
       'rich-textarea .ql-editor, [contenteditable="true"][role="textbox"], textarea[aria-label*="prompt" i]';
     // 优先锁定底部主聊天输入区，避免任务模式弹窗或内嵌追问卡片抢占焦点
@@ -403,16 +489,19 @@
       }
       const found = root.querySelector(editorSelectors);
       if (found && isElementVisible(found)) {
+        cachedEditorEl = found;
         return found;
       }
     }
     const all = document.querySelectorAll(editorSelectors);
     for (const el of all) {
       if (!el.closest('#gemini-aa-root') && !el.closest(DIALOG_SELECTOR) && isElementVisible(el)) {
+        cachedEditorEl = el;
         return el;
       }
     }
-    return document.querySelector(editorSelectors);
+    cachedEditorEl = document.querySelector(editorSelectors);
+    return cachedEditorEl;
   }
 
   function getEditorRawText(editor) {
@@ -449,7 +538,7 @@
     if (!editor) {
       return false;
     }
-    const isMentionCommand = /^@[A-Za-z0-9_.-]+(?:\s|$)/.test(text);
+    const isMentionCommand = /^@[^\s,，:：]+(?:\s|$)/.test(text);
     if (!document.hidden || isMentionCommand) {
       try {
         editor.focus();
@@ -461,10 +550,10 @@
     if (editor.tagName === 'TEXTAREA' || editor.tagName === 'INPUT') {
       editor.value = text;
     } else if (isMentionCommand) {
-      // Gemini 的 @Mac 是 Quill inline-chip，需逐字触发 @Mac + 空格才能生成真实 MCP 提及芯片
+      // Gemini 的 @MCP 是 Quill inline-chip，需逐字触发 @<MCP名> + 空格才能生成真实 MCP 提及芯片
       const normalized = text.replace(/\r\n/g, '\n');
-      const m = normalized.match(/^(@[A-Za-z0-9_.-]+)([\t ]*)(\n?)([\s\S]*)$/);
-      const mentionToken = m ? m[1] : '@Mac';
+      const m = normalized.match(/^(@[^\s,，:：]+)([\t ]*)(\n?)([\s\S]*)$/);
+      const mentionToken = m ? m[1] : getMcpMentionToken();
       const hasNewlineAfterMention = Boolean(m && m[3] === '\n');
       const trailing = m ? m[4] : '';
       let chipInserted = false;
@@ -557,6 +646,63 @@
     return true;
   }
 
+  function extractMentionTokenPrefix(text) {
+    const m = String(text || '').trim().match(/^(@[^\s,，:：]+)(?:\s|$)/);
+    return m ? m[1] : '';
+  }
+
+  function tryClickMentionDropdownOption(editor, mentionToken, maxWaitMs = 700) {
+    if (!editor || !mentionToken) {
+      return Promise.resolve(false);
+    }
+    if (editor.querySelector && editor.querySelector('[data-at-mention-chip="true"]')) {
+      return Promise.resolve(true);
+    }
+    const targetName = mentionToken.replace(/^@+/, '').trim();
+    if (!targetName) {
+      return Promise.resolve(false);
+    }
+    const matchRe = new RegExp(`(^|\\s|@)${escapeRegExp(targetName)}($|\\s)`, 'i');
+    const stepMs = 100;
+    const maxAttempts = Math.max(1, Math.min(8, Math.floor(maxWaitMs / stepMs)));
+
+    return new Promise((resolve) => {
+      let attempt = 0;
+      const tick = () => {
+        if (!editor.isConnected) {
+          resolve(false);
+          return;
+        }
+        if (editor.querySelector && editor.querySelector('[data-at-mention-chip="true"]')) {
+          resolve(true);
+          return;
+        }
+        const options = document.querySelectorAll('[role="option"], mat-option, .at-mention-item');
+        for (const opt of options) {
+          if (opt.closest('#gemini-aa-root') || !isElementVisible(opt)) {
+            continue;
+          }
+          const txt = normalizeText(opt);
+          if (matchRe.test(txt) || txt.toLowerCase().includes(targetName.toLowerCase())) {
+            triggerClick(opt);
+            window.setTimeout(() => {
+              const ok = Boolean(editor.querySelector && editor.querySelector('[data-at-mention-chip="true"]'));
+              resolve(ok);
+            }, 140);
+            return;
+          }
+        }
+        attempt += 1;
+        if (attempt >= maxAttempts) {
+          resolve(Boolean(editor.querySelector && editor.querySelector('[data-at-mention-chip="true"]')));
+          return;
+        }
+        window.setTimeout(tick, stepMs);
+      };
+      window.setTimeout(tick, 70);
+    });
+  }
+
   function getSendButton() {
     const SIDENAV_ANCESTOR =
       'bard-sidenav, side-navigation-content, conversations-list, gem-nav-list-item, [data-test-id="conversation"]';
@@ -632,7 +778,13 @@
       'button[aria-label*="Stop"], button[aria-label*="停止"], .stop-icon, button[data-test-id="stop-button"]'
     );
     for (const el of stopCandidates) {
-      if (!el.closest('#gemini-aa-root') && !el.closest(SIDENAV_ANCESTOR) && isElementVisible(el)) {
+      if (
+        !el.closest('#gemini-aa-root') &&
+        !el.closest(SIDENAV_ANCESTOR) &&
+        el.getAttribute('aria-haspopup') !== 'menu' &&
+        !/更多选项|more options/i.test(el.getAttribute('aria-label') || '') &&
+        isElementVisible(el)
+      ) {
         return true;
       }
     }
@@ -783,8 +935,88 @@
     return focused && Date.now() - lastUserInputAt < 4000;
   }
 
-  // 稳健填充并提交：等待发送按钮激活 + 滞留自动重试
+  function detectQuotaBanner() {
+    let exhausted = false;
+    let text = '';
+    const bannerEl = document.querySelector('gemini-quota-banner');
+    if (bannerEl && isElementVisible(bannerEl)) {
+      exhausted = true;
+      text = normalizeText(bannerEl).slice(0, 220) || 'gemini-quota-banner';
+    } else {
+      const containers = document.querySelectorAll('input-container, resque-banner, .input-area-container');
+      for (const container of containers) {
+        if (!isElementVisible(container)) {
+          continue;
+        }
+        const txt = (container.innerText || container.textContent || '').trim();
+        const m = txt.match(QUOTA_BANNER_RE);
+        if (m) {
+          exhausted = true;
+          text = m[0].replace(/\s+/g, ' ').trim().slice(0, 220);
+          break;
+        }
+      }
+    }
+    if (exhausted && !lastQuotaExhausted) {
+      console.warn(`[Gemini Auto Allow] 检测到用量限额提示，已熔断自动续跑与队列派发：${text}`);
+    }
+    lastQuotaExhausted = exhausted;
+    lastQuotaBannerText = text;
+    return { exhausted, text };
+  }
+
+  function dismissAnnouncements() {
+    if (!settings.autoDismissAnnouncements || document.hidden) {
+      return 0;
+    }
+    const now = Date.now();
+    if (now - lastAnnouncementDismissAt < 3000) {
+      return 0;
+    }
+    const confirmContainers = new Set(collectConfirmationContainers());
+    const dialogs = document.querySelectorAll('[role="dialog"]');
+    let closed = 0;
+    for (const dlg of dialogs) {
+      if (!isElementVisible(dlg)) {
+        continue;
+      }
+      if ((dlg.id && dlg.id.startsWith('gemini-aa-')) || dlg.closest('#gemini-aa-root') || confirmContainers.has(dlg)) {
+        continue;
+      }
+      if (
+        dlg.querySelector(
+          'input, textarea, select, [contenteditable="true"], [role="textbox"], [role="combobox"], [role="searchbox"], [role="radiogroup"]'
+        )
+      ) {
+        continue;
+      }
+      const txt = normalizeText(dlg);
+      if (!txt) {
+        continue;
+      }
+      if (
+        DANGEROUS_DIALOG_PATTERN.test(txt) ||
+        /limit|quota|rate|额度|限流|次数已达上限|temporarily|确认|删除|delete|permission|允许|allow|deny|拒绝/i.test(txt)
+      ) {
+        continue;
+      }
+      lastAnnouncementDismissAt = now;
+      document.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true })
+      );
+      closed += 1;
+      console.info(`[Gemini Auto Allow] 已自动 Esc 关闭非交互推广弹窗：${txt.slice(0, 60)}`);
+      break;
+    }
+    return closed;
+  }
+
+  // 稳健填充并提交：等待发送按钮激活 + @MCP 芯片加固 + 滞留自动重试
   function fillAndSubmitPrompt(text, onDone) {
+    if (detectQuotaBanner().exhausted) {
+      if (onDone) onDone(false);
+      return false;
+    }
     const editor = getEditor();
     if (!editor) {
       if (onDone) onDone(false);
@@ -812,6 +1044,10 @@
     };
 
     const trySubmit = () => {
+      if (detectQuotaBanner().exhausted) {
+        finish(false);
+        return;
+      }
       attempts += 1;
       const currentEditor = getEditor();
       if (!currentEditor) {
@@ -854,7 +1090,14 @@
       }, 360);
     };
 
-    window.setTimeout(trySubmit, 120);
+    const mentionToken = extractMentionTokenPrefix(text);
+    if (mentionToken && editor.querySelector && !editor.querySelector('[data-at-mention-chip="true"]')) {
+      tryClickMentionDropdownOption(editor, mentionToken, 650).then(() => {
+        window.setTimeout(trySubmit, 90);
+      });
+    } else {
+      window.setTimeout(trySubmit, 120);
+    }
     return true;
   }
 
@@ -1188,6 +1431,9 @@
         if (e.isComposing || e.keyCode === 229) {
           return;
         }
+        if (projectPickerOpen || document.documentElement?.dataset?.gaProjectPickerOpen === '1') {
+          return;
+        }
         if (e.key !== 'Enter') {
           return;
         }
@@ -1238,6 +1484,9 @@
     if (!ignorePaused && queuePaused) {
       return false;
     }
+    if (detectQuotaBanner().exhausted) {
+      return false;
+    }
     if (isGenerating() || hasPendingConfirmationCard()) {
       return false;
     }
@@ -1285,7 +1534,7 @@
       return;
     }
 
-    if (isGenerating() || hasPendingConfirmationCard()) {
+    if (detectQuotaBanner().exhausted || isGenerating() || hasPendingConfirmationCard()) {
       if (queueDispatchTimer) {
         clearTimeout(queueDispatchTimer);
         queueDispatchTimer = null;
@@ -1773,8 +2022,14 @@
               '四个 action 的判定规则：\n' +
               '1) "done"：AI 已完整完成任务、给出最终报告/总结/版本更新说明、普通问答/闲聊，或已将后台任务交由本地守护进程接管等待回调，无需再发回复。\n' +
               '2) "need_human"：AI 要求用户做无明显默认项的多选拍板、显式标明【等待人工选择】、索要个人私密信息/账号/凭据/未提供路径，或涉及删除/外发邮件消息/付费等高风险不可逆操作。\n' +
-              '3) "reply_with_mac"：只要从语义上看，AI 因为当前窗口没有挂载/没有触发/断开了 @Mac、访问不到本机文件/数据库/脚本或缺少外网/Mac MCP 权限而受阻（无论 AI 具体如何措辞），或者 AI 明确让你回复 @Mac 来启动本机操作，就选此项！reply 必须严格以 "@Mac " 开头（脚本会自动生成真实 @Mac 挂载芯片），紧接着下达要在 Mac 本机直接执行的下一步具体指令，绝不建议用户手动开新窗口或自己去终端跑命令；若预计执行超过 30 秒，顺带要求按 ~/.agents/skills/gemini-agent/SKILL.md 用 gemini_agent.py run（带唯一 --nonce）脱壳后台执行并在挂完后用 closing_phrase 等待回调。\n' +
-              '4) "reply"：AI 在阶段性汇报后询问是否继续下一步、确认低风险默认参数/推荐方案，或需要一句明确推进指令即可继续往下跑（且无需新挂载 @Mac）。reply 禁止只写空泛的“继续”二字，写 1-2 句具体明确的下一步指令（不超过 140 字，与对话语言一致）。',
+              '3) "reply_with_mac"：只要从语义上看，AI 因为当前窗口没有挂载/没有触发/断开了 ' +
+              getMcpMentionToken() +
+              '、访问不到本机文件/数据库/脚本或缺少本地 MCP 权限而受阻（无论 AI 具体如何措辞），或者 AI 明确让你回复 @MCP 来启动本机操作，就选此项！reply 必须严格以 "' +
+              getMcpMentionToken() +
+              ' " 开头（脚本会自动生成真实挂载芯片），紧接着下达要在本地直接执行的下一步具体指令，绝不建议用户手动开新窗口或自己去终端跑命令。\n' +
+              '4) "reply"：AI 在阶段性汇报后询问是否继续下一步、确认低风险默认参数/推荐方案，或需要一句明确推进指令即可继续往下跑（且无需新挂载 ' +
+              getMcpMentionToken() +
+              '）。reply 禁止只写空泛的“继续”二字，写 1-2 句具体明确的下一步指令（不超过 140 字，与对话语言一致）。',
           },
           {
             role: 'user',
@@ -1855,6 +2110,15 @@
         clearTimeout(pendingContinueTimer);
         pendingContinueTimer = null;
       }
+      return;
+    }
+
+    if (detectQuotaBanner().exhausted) {
+      if (pendingContinueTimer) {
+        clearTimeout(pendingContinueTimer);
+        pendingContinueTimer = null;
+      }
+      lastDecisionStatus = '🚫 当前账号已达用量限额（已暂停自动续跑）';
       return;
     }
 
@@ -2001,11 +2265,12 @@
               return;
             }
             consecutiveMacReconnects += 1;
+            const mcpToken = getMcpMentionToken();
             const macReply = s2Res.reply
-              ? /^@Mac(?:\s|$)/i.test(s2Res.reply)
-                ? s2Res.reply
-                : `@Mac ${s2Res.reply}`
-              : MAC_RECONNECT_REPLY_TEXT;
+              ? /^@[^\s,，:：]+(?:\s|$)/.test(s2Res.reply)
+                ? resolveMcpPlaceholders(s2Res.reply)
+                : `${mcpToken} ${s2Res.reply}`
+              : resolveMcpPlaceholders(MAC_RECONNECT_REPLY_TEXT);
             if (settings.s2SendMode === 'queue') {
               lastHandledResponseKey = info.key;
               needsHumanChoice = true;
@@ -2208,10 +2473,15 @@
     hasCompletedReply = false;
     lastRawGeneratingAt = 0;
     consecutiveMacReconnects = 0;
+    lastQuotaExhausted = false;
+    lastQuotaBannerText = '';
     if (isNewChatPath(nextPath)) {
       taskModeAppliedForSession = false;
     }
     closePromptPicker(false);
+    if (typeof closeProjectPicker === 'function') {
+      closeProjectPicker(false);
+    }
     if (pendingContinueTimer) {
       clearTimeout(pendingContinueTimer);
       pendingContinueTimer = null;
@@ -2246,27 +2516,32 @@
   function getCurrentTabState() {
     if (hasPendingConfirmationCard()) return 'approval';
     if (isGenerating()) return 'generating';
+    if (lastQuotaExhausted) return 'quota_exhausted';
     if (queue.length > 0) return 'queued';
     if (isLastReplyDaemonBackgroundWait()) return 'background';
     return 'idle';
   }
 
   function cleanTitle(raw) {
-    return (raw || 'Gemini')
+    return String(raw || 'Gemini')
+      .replace(/\s*[-–—]\s*(?:Google\s+)?Gemini\s*$/i, '')
       .replace(
-        /^(?:\[|【)(?:⏳审批|🙋待选择|🙋待选|⚡运行|🤖子代理[^\】\]]*|🔄后台|✅完成|📋排队\d+|⏸暂停\d+)(?:\]|】)\s*/,
+        /^(?:\[|【)(?:⏳审批|🚫限额|🙋待选择|🙋待选|⚡运行|🤖子代理[^】\]]*|🔄后台|✅完成|📋排队\d+|⏸暂停\d+)(?:\]|】)\s*/g,
         ''
       )
-      .trim();
+      .trim() || 'Gemini';
   }
 
   function updateTabTitle() {
-    const currentClean = cleanTitle(document.title);
-    if (currentClean) {
-      basePageTitle = currentClean;
+    if (document.title && document.title !== lastAppliedTabTitle) {
+      const currentClean = cleanTitle(document.title);
+      if (currentClean) {
+        basePageTitle = currentClean;
+      }
     }
     if (!settings.titleStatusEnabled) {
       if (document.title !== basePageTitle) {
+        lastAppliedTabTitle = basePageTitle;
         document.title = basePageTitle;
       }
       return;
@@ -2283,6 +2558,8 @@
     let prefix = '';
     if (state === 'approval') {
       prefix = '【⏳审批】';
+    } else if (state === 'quota_exhausted') {
+      prefix = '【🚫限额】';
     } else if (needsHumanChoice) {
       prefix = '【🙋待选】';
     } else if (queuePaused && queue.length > 0) {
@@ -2299,6 +2576,7 @@
     }
     const targetTitle = prefix + basePageTitle;
     if (document.title !== targetTitle) {
+      lastAppliedTabTitle = targetTitle;
       document.title = targetTitle;
     }
   }
@@ -2308,12 +2586,17 @@
       return;
     }
     try {
+      const sub = getRunningSubagentsInfo();
       tabChannel.postMessage({
         type: 'heartbeat',
         tabId: TAB_ID,
         title: basePageTitle,
         path: currentPath,
+        accountIndex: getUrlAccountIndex(),
         state: getCurrentTabState(),
+        quotaExhausted: Boolean(lastQuotaExhausted),
+        needsHumanChoice: Boolean(needsHumanChoice),
+        subagentSummary: sub && sub.running ? sub.summary || '运行' : '',
         queueCount: queue.length,
         paused: queuePaused,
         clickCount,
@@ -2346,6 +2629,10 @@
           try {
             localStorage.setItem(STORAGE_OPENED_FLAGS_KEY, JSON.stringify(map));
           } catch (_) {}
+        } else if (data.type === 'mute-flag-conv' && data.convId) {
+          latchedFlaggedConvIds.add(data.convId);
+        } else if (data.type === 'unmute-flag-conv' && data.convId) {
+          latchedFlaggedConvIds.delete(data.convId);
         } else if (data.type === 'auto-tab-done' && data.convId) {
           const handle = openedTabHandles.get(data.convId);
           if (handle && typeof handle.close === 'function') {
@@ -2569,6 +2856,74 @@
     }
   }
 
+  function loadMutedFlagsMap() {
+    try {
+      const raw = localStorage.getItem(STORAGE_MUTED_FLAGS_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {
+          const now = Date.now();
+          const cleaned = {};
+          let dirty = false;
+          for (const [k, ts] of Object.entries(parsed)) {
+            if (typeof ts === 'number' && now - ts < SIDEBAR_MUTED_FLAG_TTL_MS) {
+              cleaned[k] = ts;
+            } else {
+              dirty = true;
+            }
+          }
+          if (dirty) {
+            try {
+              localStorage.setItem(STORAGE_MUTED_FLAGS_KEY, JSON.stringify(cleaned));
+            } catch (_) {}
+          }
+          return cleaned;
+        }
+      }
+    } catch (_) {}
+    return {};
+  }
+
+  function muteFlagConv(convId) {
+    if (!convId) return;
+    const map = loadMutedFlagsMap();
+    map[convId] = Date.now();
+    try {
+      localStorage.setItem(STORAGE_MUTED_FLAGS_KEY, JSON.stringify(map));
+    } catch (_) {}
+    latchedFlaggedConvIds.add(convId);
+    if (tabChannel) {
+      try {
+        tabChannel.postMessage({ type: 'mute-flag-conv', tabId: TAB_ID, convId, ts: Date.now() });
+      } catch (_) {}
+    }
+  }
+
+  function unmuteFlagConv(convId) {
+    if (!convId) return;
+    const map = loadMutedFlagsMap();
+    if (!Object.prototype.hasOwnProperty.call(map, convId)) {
+      return;
+    }
+    delete map[convId];
+    try {
+      localStorage.setItem(STORAGE_MUTED_FLAGS_KEY, JSON.stringify(map));
+    } catch (_) {}
+    latchedFlaggedConvIds.delete(convId);
+    if (tabChannel) {
+      try {
+        tabChannel.postMessage({ type: 'unmute-flag-conv', tabId: TAB_ID, convId, ts: Date.now() });
+      } catch (_) {}
+    }
+  }
+
+  function clearAllMutedFlags() {
+    try {
+      localStorage.removeItem(STORAGE_MUTED_FLAGS_KEY);
+    } catch (_) {}
+    latchedFlaggedConvIds.clear();
+  }
+
   function isConversationOpenInAnyTab(convId) {
     if (!convId) {
       return false;
@@ -2611,9 +2966,10 @@
   }
 
   function checkAutoCloseHandledTab() {
-    if (!isAutoOpenedTab || !settings.autoCloseHandledTab || autoTabCloseSent) {
+    if (!isAutoOpenedTab) {
       return;
     }
+    const currentConvId = extractConversationIdFromPath(location.pathname);
     // 如果用户主动切到这个标签页查看或正在输入框打字，暂不关闭，避免打断用户
     const editor = getEditor();
     const userTyping = editor && getEditorRawText(editor).length > 0;
@@ -2628,6 +2984,21 @@
 
     if (clickCount > 0 || consecutiveContinues > 0 || isGenerating() || hasPendingConfirmationCard() || isScriptSubmitting) {
       sawActivityInAutoTab = true;
+      if (autoTabNoActionMuted && currentConvId) {
+        autoTabNoActionMuted = false;
+        unmuteFlagConv(currentConvId);
+      }
+    }
+
+    const now = Date.now();
+    // 打开满 8 秒仍无任何审批/生成动作：说明只是挂着待输入徽章的空任务或残留小旗，写入 24h 静默表防重弹
+    if (!sawActivityInAutoTab && !busy && !userTyping && !autoTabNoActionMuted && currentConvId && now - tabLoadedAt >= 8000) {
+      autoTabNoActionMuted = true;
+      muteFlagConv(currentConvId);
+    }
+
+    if (!settings.autoCloseHandledTab || autoTabCloseSent) {
+      return;
     }
 
     if (busy || userTyping || !document.hidden) {
@@ -2635,7 +3006,6 @@
       return;
     }
 
-    const now = Date.now();
     if (!autoTabIdleSince) {
       autoTabIdleSince = now;
       return;
@@ -2647,7 +3017,11 @@
 
     if (now - autoTabIdleSince >= requiredIdle && now - tabLoadedAt >= 8000) {
       autoTabCloseSent = true;
-      const convId = extractConversationIdFromPath(location.pathname);
+      const convId = currentConvId;
+      if (!sawActivityInAutoTab && convId) {
+        autoTabNoActionMuted = true;
+        muteFlagConv(convId);
+      }
       console.info(
         `[Gemini Auto Allow] 自动打开的任务标签（${convId || location.pathname}）已完工并持续空闲，正在自动关闭`
       );
@@ -2659,11 +3033,15 @@
       try {
         window.close();
       } catch (_) {}
+      window.setTimeout(() => {
+        autoTabCloseSent = false;
+      }, 6000);
     }
   }
 
   function checkSidebarApprovalFlags() {
-    if (!settings.sidebarFlagWatch || !settings.autoApprove) {
+    // 禁止 #gaa_auto=1 自动打开的后台临时标签套娃扫描侧边栏再开其他标签
+    if (isAutoOpenedTab || !settings.sidebarFlagWatch || !settings.autoApprove) {
       return;
     }
     const items = [
@@ -2682,7 +3060,9 @@
       return;
     }
 
-    // 先统计当前侧边栏仍带小旗子的会话集合，并释放已消失小旗的状态锁
+    const mutedMap = loadMutedFlagsMap();
+
+    // 先统计当前侧边栏仍带小旗子的会话集合，并释放已消失小旗的状态锁与静默锁
     const currentFlagged = [];
     const currentFlaggedIds = new Set();
     for (const item of items) {
@@ -2694,12 +3074,20 @@
       if (!info) {
         continue;
       }
+      if (SIDEBAR_EMPTY_TASK_TITLE_PATTERN.test(info.title || '')) {
+        continue;
+      }
       currentFlaggedIds.add(info.convId);
       currentFlagged.push({ info, reason });
     }
     for (const latchedId of [...latchedFlaggedConvIds]) {
       if (!currentFlaggedIds.has(latchedId)) {
         latchedFlaggedConvIds.delete(latchedId);
+      }
+    }
+    for (const mutedId of Object.keys(mutedMap)) {
+      if (!currentFlaggedIds.has(mutedId)) {
+        unmuteFlagConv(mutedId);
       }
     }
 
@@ -2711,6 +3099,11 @@
     const openedMap = loadOpenedFlagsMap();
 
     for (const { info, reason } of currentFlagged) {
+      // 如果该会话此前自动打开后无任何审批/生成动作（在持久静默期内），跳过避免关了又弹
+      if (Object.prototype.hasOwnProperty.call(mutedMap, info.convId)) {
+        latchedFlaggedConvIds.add(info.convId);
+        continue;
+      }
       // 如果这个会话的小旗子自上次处理后从未消失（侧边栏缓存未刷新），跳过避免反复重开
       if (latchedFlaggedConvIds.has(info.convId)) {
         continue;
@@ -2896,10 +3289,61 @@
         display: flex;
         flex-direction: column;
         gap: 6px;
+        cursor: pointer;
+        transition: border-color 0.16s ease, background-color 0.16s ease, transform 0.16s ease;
+      }
+      .gaa-q-card:hover {
+        border-color: rgba(138, 180, 248, 0.55);
+        background: rgba(138, 180, 248, 0.11);
+        transform: translateY(-1px);
       }
       .gaa-q-card.current {
         border-color: rgba(138, 180, 248, 0.45);
         background: rgba(138, 180, 248, 0.08);
+      }
+      .gaa-q-card.recommended {
+        border-color: rgba(129, 201, 149, 0.58);
+        background: rgba(129, 201, 149, 0.09);
+      }
+      .gaa-q-card.non-paid {
+        opacity: 0.78;
+      }
+      .gaa-q-limit-banner {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 7px 9px;
+        margin-bottom: 8px;
+        border-radius: 9px;
+        border: 1px solid rgba(242, 139, 130, 0.48);
+        background: rgba(242, 139, 130, 0.12);
+        color: #f6aea8;
+        font-size: 11px;
+        line-height: 1.4;
+      }
+      .gaa-q-tier {
+        font-size: 10px;
+        font-weight: 700;
+        padding: 1px 6px;
+        border-radius: 999px;
+        letter-spacing: 0.2px;
+        white-space: nowrap;
+      }
+      .gaa-q-tier.ultra {
+        background: linear-gradient(135deg, rgba(251, 191, 36, 0.25), rgba(167, 139, 250, 0.25));
+        color: #fde68a;
+        border: 1px solid rgba(251, 191, 36, 0.45);
+      }
+      .gaa-q-tier.pro {
+        background: rgba(96, 165, 250, 0.2);
+        color: #93c5fd;
+        border: 1px solid rgba(96, 165, 250, 0.42);
+      }
+      .gaa-q-tier.free {
+        background: rgba(255, 255, 255, 0.07);
+        color: #9aa0a6;
+        border: 1px solid rgba(255, 255, 255, 0.14);
       }
       .gaa-q-card-head {
         display: flex;
@@ -3218,15 +3662,15 @@
         color: #f28b82;
       }
 
-      /* 双空格快捷提示词菜单 */
+      /* 快捷提示词菜单 */
       #gemini-aa-prompt-picker {
         position: fixed;
         z-index: 100000;
         left: 50%;
         transform: translateX(-50%);
         bottom: 130px;
-        width: min(640px, calc(100vw - 36px));
-        max-height: 58vh;
+        width: min(520px, calc(100vw - 36px));
+        max-height: min(320px, 44vh);
         display: none;
         flex-direction: column;
         border-radius: 14px;
@@ -3241,15 +3685,15 @@
       .gaa-pp-top {
         display: flex;
         align-items: center;
-        gap: 6px;
-        padding: 8px 10px;
+        gap: 5px;
+        padding: 6px 8px;
         border-bottom: 1px solid rgba(255,255,255,0.09);
         background: rgba(255,255,255,0.02);
       }
       .gaa-pp-search {
         flex: 1;
-        min-width: 120px;
-        padding: 5px 9px;
+        min-width: 110px;
+        padding: 4px 8px;
         border-radius: 8px;
         border: 1px solid rgba(255,255,255,0.16);
         background: rgba(14, 15, 20, 0.92);
@@ -3261,18 +3705,25 @@
       .gaa-pp-cats {
         display: flex;
         align-items: center;
-        gap: 5px;
-        padding: 6px 10px;
+        justify-content: space-between;
+        gap: 6px;
+        padding: 5px 8px;
         border-bottom: 1px solid rgba(255,255,255,0.07);
-        overflow-x: auto;
         flex-shrink: 0;
+      }
+      .gaa-pp-cat-tabs {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        overflow-x: auto;
+        min-width: 0;
       }
       .gaa-pp-cat {
         border: 1px solid rgba(255,255,255,0.14);
         background: rgba(255,255,255,0.05);
         color: #bdc1c6;
         border-radius: 999px;
-        padding: 2px 9px;
+        padding: 1px 8px;
         font-size: 11px;
         cursor: pointer;
         white-space: nowrap;
@@ -3282,20 +3733,42 @@
         border-color: rgba(138, 180, 248, 0.65);
         color: #8ab4f8;
       }
+      .gaa-pp-mcp-box {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        flex-shrink: 0;
+        padding: 2px 6px;
+        border-radius: 7px;
+        border: 1px solid rgba(255,255,255,0.14);
+        background: rgba(14, 15, 20, 0.85);
+        font-size: 11px;
+        color: #9aa0a6;
+      }
+      .gaa-pp-mcp-input {
+        width: 58px;
+        border: none;
+        background: transparent;
+        color: #8ab4f8;
+        font-size: 11px;
+        font-weight: 600;
+        outline: none;
+        padding: 0;
+      }
       .gaa-pp-list {
         overflow-y: auto;
-        padding: 6px;
+        padding: 5px;
         display: flex;
         flex-direction: column;
-        gap: 4px;
+        gap: 3px;
       }
       .gaa-pp-item {
         display: flex;
         align-items: flex-start;
         justify-content: space-between;
-        gap: 8px;
-        padding: 7px 9px;
-        border-radius: 9px;
+        gap: 6px;
+        padding: 6px 8px;
+        border-radius: 8px;
         border: 1px solid transparent;
         background: rgba(255,255,255,0.03);
         cursor: pointer;
@@ -3309,16 +3782,16 @@
       .gaa-pp-item-head {
         display: flex;
         align-items: center;
-        gap: 6px;
-        margin-bottom: 2px;
+        gap: 5px;
+        margin-bottom: 1px;
         flex-wrap: wrap;
       }
       .gaa-pp-idx {
         display: inline-flex;
         align-items: center;
         justify-content: center;
-        min-width: 17px;
-        height: 17px;
+        min-width: 15px;
+        height: 15px;
         padding: 0 4px;
         border-radius: 5px;
         background: rgba(255,255,255,0.1);
@@ -3329,7 +3802,7 @@
       .gaa-pp-title { font-weight: 600; color: #e8eaed; font-size: 12px; }
       .gaa-pp-tag {
         font-size: 10px;
-        padding: 1px 6px;
+        padding: 0 5px;
         border-radius: 999px;
         background: rgba(138, 180, 248, 0.16);
         color: #8ab4f8;
@@ -3338,6 +3811,7 @@
       .gaa-pp-preview {
         color: #9aa0a6;
         font-size: 11px;
+        line-height: 1.35;
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
@@ -3347,12 +3821,54 @@
         align-items: center;
         justify-content: space-between;
         gap: 8px;
-        padding: 5px 10px;
+        padding: 4px 8px;
         border-top: 1px solid rgba(255,255,255,0.08);
         font-size: 10px;
         color: #9aa0a6;
         background: rgba(255,255,255,0.02);
+        flex-shrink: 0;
       }
+
+      /* // 快捷项目路径选择器 */
+      #gemini-aa-project-picker {
+        position: fixed;
+        z-index: 100001;
+        left: 50%;
+        transform: translateX(-50%);
+        bottom: 130px;
+        width: min(540px, calc(100vw - 36px));
+        max-height: min(330px, 46vh);
+        display: none;
+        flex-direction: column;
+        border-radius: 14px;
+        border: 1px solid rgba(129, 201, 149, 0.44);
+        background: rgba(20, 23, 29, 0.98);
+        backdrop-filter: blur(14px);
+        box-shadow: 0 14px 40px rgba(0,0,0,0.56);
+        overflow: hidden;
+        font-size: 12px;
+      }
+      #gemini-aa-project-picker.open { display: flex; }
+      .gaa-pj-path {
+        color: #8ab4f8;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 11px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      #gemini-aa-project-modal {
+        position: fixed;
+        inset: 0;
+        z-index: 100006;
+        background: rgba(0, 0, 0, 0.58);
+        backdrop-filter: blur(4px);
+        display: none;
+        align-items: center;
+        justify-content: center;
+        padding: 18px;
+      }
+      #gemini-aa-project-modal.open { display: flex; }
 
       /* 自定义提示词管理弹窗 */
       #gemini-aa-prompt-modal {
@@ -4160,6 +4676,9 @@
 
     const peers = getActivePeerTabs();
     const approvalPeers = peers.filter((p) => p.state === 'approval').length;
+    const quotaAlertCount =
+      (lastQuotaExhausted ? 1 : 0) +
+      peers.filter((p) => p.state === 'quota_exhausted' || p.quotaExhausted).length;
     const totalTabs = peers.length + 1;
 
     // 顶部极简标题栏
@@ -4199,26 +4718,42 @@
     );
     popoverEl.appendChild(statsBar);
 
-    // 最常用：一键插入提示词 + 管理词库
+    // 最常用：一键插入提示词 + // 项目路径 + 管理词库
     const promptEntryRow = document.createElement('div');
-    promptEntryRow.style.cssText = 'display:flex;gap:6px;margin:4px 0 8px;';
+    promptEntryRow.style.cssText = 'display:flex;gap:5px;margin:4px 0 8px;';
     const quickOpenBtn = document.createElement('button');
     quickOpenBtn.type = 'button';
     quickOpenBtn.className = 'gaa-btn active';
-    quickOpenBtn.style.cssText = 'flex:1;padding:5px 8px;display:inline-flex;align-items:center;justify-content:center;gap:5px;font-weight:600;';
-    quickOpenBtn.append(createSvgIcon('sparkles', 12), document.createTextNode(`插入提示词 (${customPrompts.length})`));
-    quickOpenBtn.title = '打开提示词选单（在输入框连按两次空格也可唤出）';
+    quickOpenBtn.style.cssText = 'flex:1;padding:5px 7px;display:inline-flex;align-items:center;justify-content:center;gap:4px;font-weight:600;';
+    quickOpenBtn.append(createSvgIcon('sparkles', 12), document.createTextNode(`提示词 (${customPrompts.length})`));
+    quickOpenBtn.title = '打开提示词选单（空输入框点击也可自动唤出）';
     quickOpenBtn.addEventListener('click', () => {
       popoverOpen = false;
       popoverEl.classList.remove('open');
       if (badgeBtn) badgeBtn.classList.remove('active');
       openPromptPicker(getEditor(), false);
     });
+    const quickProjBtn = document.createElement('button');
+    quickProjBtn.type = 'button';
+    quickProjBtn.className = 'gaa-btn';
+    quickProjBtn.style.cssText = 'padding:5px 8px;white-space:nowrap;';
+    quickProjBtn.textContent = `路径// (${customProjects.length})`;
+    quickProjBtn.title = '快速插入常用项目路径（在输入框打 // 也可直接唤出）';
+    quickProjBtn.addEventListener('click', () => {
+      popoverOpen = false;
+      popoverEl.classList.remove('open');
+      if (badgeBtn) badgeBtn.classList.remove('active');
+      if (customProjects.length === 0) {
+        openProjectManager();
+      } else {
+        openProjectPicker(getEditor(), '', '');
+      }
+    });
     const openMgrBtn = document.createElement('button');
     openMgrBtn.type = 'button';
     openMgrBtn.className = 'gaa-btn';
-    openMgrBtn.style.cssText = 'padding:5px 9px;';
-    openMgrBtn.textContent = '管理';
+    openMgrBtn.style.cssText = 'padding:5px 8px;white-space:nowrap;';
+    openMgrBtn.textContent = '词库';
     openMgrBtn.title = '新增 / 编辑 / 导入导出自定义提示词';
     openMgrBtn.addEventListener('click', () => {
       popoverOpen = false;
@@ -4226,7 +4761,7 @@
       if (badgeBtn) badgeBtn.classList.remove('active');
       openPromptManager();
     });
-    promptEntryRow.append(quickOpenBtn, openMgrBtn);
+    promptEntryRow.append(quickOpenBtn, quickProjBtn, openMgrBtn);
     popoverEl.appendChild(promptEntryRow);
 
     const renderToggleRow = (item) => {
@@ -4341,6 +4876,8 @@
       { label: '无“始终允许”时回退“允许”', key: 'fallbackToChatOrOnce' },
       { label: `监测侧边栏小旗${autoOpenedCount > 0 ? `(${autoOpenedCount})` : ''}`, key: 'sidebarFlagWatch' },
       { label: '自动打开的标签完工自动关', key: 'autoCloseHandledTab' },
+      { label: '// 快捷项目路径选择器', key: 'projectPickerEnabled' },
+      { label: '自动关闭纯推广弹窗', key: 'autoDismissAnnouncements' },
       { label: '紧凑窄窗主题', key: 'compactNarrowTheme' },
       { label: '排队新条默认并入上一条', key: 'queueMergeByDefault' },
       { label: '右侧边栏显示 5h/周 额度圆环', key: 'quotaMonitorEnabled' },
@@ -4350,6 +4887,38 @@
     for (const item of advToggles) {
       advDetails.appendChild(renderToggleRow(item));
     }
+
+    const mutedCount = Object.keys(loadMutedFlagsMap()).length;
+    const mutedRow = document.createElement('div');
+    mutedRow.className = 'gaa-toggle-row';
+    const mutedLbl = document.createElement('span');
+    mutedLbl.style.cssText = 'font-size:11px;color:#9aa0a6;';
+    mutedLbl.textContent = `假小旗 24h 静默名单 (${mutedCount})`;
+    const mutedOps = document.createElement('span');
+    mutedOps.style.cssText = 'display:inline-flex;gap:4px;';
+    const projMgrLink = document.createElement('button');
+    projMgrLink.type = 'button';
+    projMgrLink.className = 'gaa-icon-btn';
+    projMgrLink.textContent = '管理路径';
+    projMgrLink.addEventListener('click', () => {
+      popoverOpen = false;
+      popoverEl.classList.remove('open');
+      if (badgeBtn) badgeBtn.classList.remove('active');
+      openProjectManager();
+    });
+    const clearMutedBtn = document.createElement('button');
+    clearMutedBtn.type = 'button';
+    clearMutedBtn.className = `gaa-icon-btn ${mutedCount > 0 ? 'merged-on' : ''}`;
+    clearMutedBtn.textContent = '清空';
+    clearMutedBtn.disabled = mutedCount === 0;
+    clearMutedBtn.title = '清空假小旗 24h 静默列表，重新巡检这些会话';
+    clearMutedBtn.addEventListener('click', () => {
+      clearAllMutedFlags();
+      renderPopover();
+    });
+    mutedOps.append(projMgrLink, clearMutedBtn);
+    mutedRow.append(mutedLbl, mutedOps);
+    advDetails.appendChild(mutedRow);
 
     if (settings.decisionEnabled) {
       const box = document.createElement('div');
@@ -4520,28 +5089,37 @@
     }
     popoverEl.appendChild(advDetails);
 
-    // 折叠区 2：多标签状态总览（默认收起，有卡审批自动标红提示）
+    // 折叠区 2：多标签状态总览（默认收起，有卡审批或限额自动高亮提醒）
     const tabsDetails = document.createElement('details');
     tabsDetails.className = 'gaa-details';
     const tabsSum = document.createElement('summary');
+    const summaryAlerts = [];
+    if (approvalPeers > 0) summaryAlerts.push(`⚠️ ${approvalPeers} 待审批`);
+    if (quotaAlertCount > 0) summaryAlerts.push(`🚫 ${quotaAlertCount} 限额`);
     tabsSum.textContent =
-      approvalPeers > 0
-        ? `▸ 多标签状态（共 ${totalTabs} 个 · ⚠️ ${approvalPeers} 待审批）`
+      summaryAlerts.length > 0
+        ? `▸ 多标签状态（共 ${totalTabs} 个 · ${summaryAlerts.join(' · ')}）`
         : `▸ 多标签状态（共 ${totalTabs} 个）`;
     tabsDetails.appendChild(tabsSum);
 
     const stateLabelMap = {
       approval: ['卡审批', 'approval'],
+      quota_exhausted: ['已限额', 'approval'],
       generating: ['运行中', 'generating'],
       background: ['后台中', 'generating'],
       queued: ['排队中', 'queued'],
       idle: ['空闲', 'idle'],
     };
 
+    const curSub = getRunningSubagentsInfo();
     const allTabs = [
       {
         title: `${basePageTitle}（当前）`,
+        accountIndex: getUrlAccountIndex(),
         state: getCurrentTabState(),
+        quotaExhausted: Boolean(lastQuotaExhausted),
+        needsHumanChoice: Boolean(needsHumanChoice),
+        subagentSummary: curSub.running ? curSub.summary || '运行' : '',
         queueCount: queue.length,
         maybeFrozen: false,
       },
@@ -4551,22 +5129,38 @@
     for (const t of allTabs) {
       const row = document.createElement('div');
       row.className = 'gaa-tab-row';
+      const accIdx = t.accountIndex !== undefined && t.accountIndex !== null ? String(t.accountIndex) : '0';
+      const accTag = document.createElement('span');
+      accTag.className = 'gaa-pp-tag';
+      accTag.style.cssText = 'flex-shrink:0;font-size:9.5px;padding:0 4px;';
+      accTag.textContent = `u/${accIdx}`;
+
       const name = document.createElement('span');
       name.className = 'gaa-tab-name';
+      name.style.flex = '1';
       name.textContent = t.title || t.path || 'Gemini';
-      name.title = t.title || t.path || 'Gemini';
+      name.title = `[u/${accIdx}] ${t.title || t.path || 'Gemini'}`;
 
       const pill = document.createElement('span');
       if (t.maybeFrozen) {
         pill.className = 'gaa-pill frozen';
         pill.textContent = '可能已冻结';
+      } else if (t.state === 'quota_exhausted' || t.quotaExhausted) {
+        pill.className = 'gaa-pill approval';
+        pill.textContent = '已限额';
+      } else if (t.needsHumanChoice && t.state !== 'approval' && t.state !== 'generating') {
+        pill.className = 'gaa-pill queued';
+        pill.textContent = '待选择';
       } else {
-        const [label, cls] = stateLabelMap[t.state] || ['空闲', 'idle'];
+        const [baseLabel, cls] = stateLabelMap[t.state] || ['空闲', 'idle'];
+        const label =
+          t.state === 'generating' && t.subagentSummary
+            ? `子代理${t.subagentSummary}`
+            : baseLabel;
         pill.className = `gaa-pill ${cls}`;
         pill.textContent = t.queueCount > 0 ? `${label}·队${t.queueCount}` : label;
       }
-      row.appendChild(name);
-      row.appendChild(pill);
+      row.append(accTag, name, pill);
       tabsDetails.appendChild(row);
     }
     popoverEl.appendChild(tabsDetails);
@@ -4677,6 +5271,10 @@
     }
     const peers = getActivePeerTabs();
     const approvalPeers = peers.filter((p) => p.state === 'approval').length;
+    const quotaAlertCount =
+      (lastQuotaExhausted ? 1 : 0) +
+      peers.filter((p) => p.state === 'quota_exhausted' || p.quotaExhausted).length;
+    const anyQuotaAlert = quotaAlertCount > 0;
     const totalTabs = peers.length + 1;
     const renderKey = [
       settings.autoApprove ? clickCount : 'off',
@@ -4684,6 +5282,7 @@
       settings.autoContinue ? consecutiveContinues : 'off',
       totalTabs,
       approvalPeers,
+      anyQuotaAlert ? 'qlim' : 'qok',
       settings.decisionEnabled ? (isUsingTrialKey() ? 'trial' : 'custom') : 'off',
     ].join('|');
     if (renderKey === lastBadgeRenderKey && badgeBtn.childElementCount > 0) {
@@ -4698,6 +5297,11 @@
       b.className = 'gaa-edge-badge alert';
       b.textContent = String(approvalPeers);
       badgeBtn.appendChild(b);
+    } else if (anyQuotaAlert) {
+      const b = document.createElement('span');
+      b.className = 'gaa-edge-badge alert';
+      b.textContent = '!';
+      badgeBtn.appendChild(b);
     } else if (queue.length > 0) {
       const b = document.createElement('span');
       b.className = 'gaa-edge-badge queue';
@@ -4705,7 +5309,7 @@
       badgeBtn.appendChild(b);
     }
 
-    badgeBtn.title = `Gemini 助手 v${SCRIPT_VERSION}｜审批:${clickCount} 排队:${queue.length} 续:${consecutiveContinues}/${MAX_CONSECUTIVE_CONTINUES} 标签:${totalTabs}`;
+    badgeBtn.title = `Gemini 助手 v${SCRIPT_VERSION}｜审批:${clickCount} 排队:${queue.length} 续:${consecutiveContinues}/${MAX_CONSECUTIVE_CONTINUES} 标签:${totalTabs}${lastQuotaExhausted ? '（当前账号已限额）' : ''}`;
   }
 
   function markInjected() {
@@ -4807,42 +5411,65 @@
     }
   }
 
-  // ==================== 模块 8：双空格自定义提示词快捷菜单与管理 ====================
+  // ==================== 模块 8：自定义提示词快捷菜单与管理 ====================
   const DEFAULT_CUSTOM_PROMPTS = [
     {
       id: 'p_default_mac',
-      title: '调用 @Mac 本地执行',
+      title: '调用 {{mcp}} 本地执行',
       category: '常用',
-      shortcut: 'mac',
-      content: '@Mac ',
+      shortcut: 'mcp',
+      summary: '快速挂载本地 MCP 工具并输入指令',
+      content: '{{mcp}} ',
       pinned: true,
       autoSend: false,
       useCount: 0,
       updatedAt: 1,
     },
     {
+      id: 'p_default_plan_exec',
+      title: '先规划后执行（定方案→确认再改）',
+      category: '常用',
+      shortcut: 'planexec',
+      summary: '先只读定位并给修改方案，确认后再一次执行与验证',
+      content:
+        '请先采用「先规划后执行」方式：\n1. 只读排查相关代码/资料与报错，暂不直接修改，给出清晰修改方案、影响范围与验证方法。\n2. 等我确认后再按方案改动，并汇报真实验证结果。',
+      pinned: true,
+      autoSend: false,
+      useCount: 0,
+      updatedAt: 2,
+    },
+    {
       id: 'p_default_plan',
       title: '直接给根因与可执行方案',
       category: '常用',
       shortcut: 'plan',
+      summary: '跳过套话，直接输出根因结论与落地步骤',
       content: '请直接给出根因分析、核心结论与一步步可执行的落地方案，避免空泛套话。',
       pinned: false,
       autoSend: false,
       useCount: 0,
-      updatedAt: 2,
+      updatedAt: 3,
     },
     {
       id: 'p_default_verify',
       title: '继续推进并端到端验收',
       category: '任务',
       shortcut: 'verify',
+      summary: '推进剩余步骤并完成真实端到端验证',
       content: '请继续推进剩余步骤，完成后做端到端真实验证并汇报结果。',
       pinned: false,
       autoSend: false,
       useCount: 0,
-      updatedAt: 3,
+      updatedAt: 4,
     },
   ];
+
+  function buildPromptSummary(item) {
+    if (!item) return '';
+    const explicit = String(item.summary || '').trim();
+    if (explicit) return resolveMcpPlaceholders(explicit);
+    return resolveMcpPlaceholders(String(item.content || '')).replace(/\s+/g, ' ').trim();
+  }
 
   function loadCustomPrompts() {
     try {
@@ -4857,12 +5484,33 @@
               title: String(p.title || '未命名提示词').trim(),
               category: String(p.category || '常用').trim() || '常用',
               shortcut: String(p.shortcut || '').trim(),
+              summary: String(p.summary || '').trim(),
               content: String(p.content || ''),
               pinned: Boolean(p.pinned),
               autoSend: Boolean(p.autoSend),
               useCount: Number(p.useCount) || 0,
               updatedAt: Number(p.updatedAt) || Date.now(),
             }));
+          // 温和升级早期默认条目（不覆盖用户自定义条目）
+          let upgraded = false;
+          for (const def of DEFAULT_CUSTOM_PROMPTS) {
+            const cur = customPrompts.find((x) => x.id === def.id);
+            if (cur) {
+              if (!cur.summary && def.summary) {
+                cur.summary = def.summary;
+                upgraded = true;
+              }
+              if (def.id === 'p_default_mac' && cur.title === '调用 @Mac 本地执行') {
+                cur.title = def.title;
+                if (cur.content === '@Mac ') cur.content = def.content;
+                upgraded = true;
+              }
+            } else if (def.id === 'p_default_plan_exec' && !customPrompts.some((x) => x.id === 'p_default_plan_exec')) {
+              customPrompts.splice(1, 0, { ...def });
+              upgraded = true;
+            }
+          }
+          if (upgraded) saveCustomPrompts();
           return;
         }
       }
@@ -4914,10 +5562,11 @@
         return true;
       }
       return (
-        (p.title || '').toLowerCase().includes(q) ||
+        resolveMcpPlaceholders(p.title || '').toLowerCase().includes(q) ||
         (p.category || '').toLowerCase().includes(q) ||
         (p.shortcut || '').toLowerCase().includes(q) ||
-        (p.content || '').toLowerCase().includes(q)
+        (p.summary || '').toLowerCase().includes(q) ||
+        resolveMcpPlaceholders(p.content || '').toLowerCase().includes(q)
       );
     });
   }
@@ -4993,7 +5642,7 @@
     if (!editor || !promptItem) {
       return;
     }
-    const rawContent = String(promptItem.content || '');
+    const rawContent = resolveMcpPlaceholders(promptItem.content || '');
     const hasCursorToken = rawContent.includes('{{cursor}}');
     const finalContent = rawContent.replace('{{cursor}}', '');
 
@@ -5011,6 +5660,10 @@
     if (!existing) {
       setEditorText(editor, finalContent);
       placeCaretAtEnd(editor);
+      const mentionToken = extractMentionTokenPrefix(finalContent);
+      if (mentionToken && editor.querySelector && !editor.querySelector('[data-at-mention-chip="true"]')) {
+        tryClickMentionDropdownOption(editor, mentionToken, 650);
+      }
     } else if (editor.tagName === 'TEXTAREA' || editor.tagName === 'INPUT') {
       const start = typeof editor.selectionStart === 'number' ? editor.selectionStart : editor.value.length;
       const end = typeof editor.selectionEnd === 'number' ? editor.selectionEnd : start;
@@ -5118,7 +5771,7 @@
         promptPickerEl.style.bottom = `${bottomPx}px`;
         promptPickerEl.style.left = `${centerX}px`;
         promptPickerEl.style.transform = 'translateX(-50%)';
-        promptPickerEl.style.width = `${Math.min(680, Math.max(360, Math.round(rect.width)))}px`;
+        promptPickerEl.style.width = `${Math.min(520, Math.max(320, Math.round(rect.width)))}px`;
         return;
       }
     }
@@ -5204,7 +5857,7 @@
       searchInput = document.createElement('input');
       searchInput.type = 'text';
       searchInput.className = 'gaa-pp-search';
-      searchInput.placeholder = '输入关键词筛选（↑↓选择 / Enter插入 / Shift+Enter直发 / 1-9快选）';
+      searchInput.placeholder = '筛选提示词…（↑↓选择 / Enter填入 / Shift直发 / 1-9快选）';
       searchInput.addEventListener('input', () => {
         promptPickerQuery = searchInput.value;
         promptPickerActiveIdx = 0;
@@ -5276,21 +5929,51 @@
       const catsEl = document.createElement('div');
       catsEl.className = 'gaa-pp-cats';
 
+      const catTabsEl = document.createElement('div');
+      catTabsEl.className = 'gaa-pp-cat-tabs';
+
+      const mcpBox = document.createElement('div');
+      mcpBox.className = 'gaa-pp-mcp-box';
+      mcpBox.title = '自定义提示词中 {{mcp}} 占位符的 @MCP 提及名（实时保存，如 @Mac / @mac3 / @Win）';
+      const mcpLbl = document.createElement('span');
+      mcpLbl.textContent = 'MCP';
+      const mcpInput = document.createElement('input');
+      mcpInput.type = 'text';
+      mcpInput.className = 'gaa-pp-mcp-input';
+      mcpInput.value = getMcpMentionToken();
+      mcpInput.placeholder = '@Mac';
+      mcpInput.addEventListener('keydown', (e) => e.stopPropagation());
+      const applyMcpInput = () => {
+        settings.mcpMentionName = normalizeMcpName(mcpInput.value);
+        saveSettings();
+        renderPromptPickerListOnly();
+      };
+      mcpInput.addEventListener('input', applyMcpInput);
+      mcpInput.addEventListener('blur', () => {
+        mcpInput.value = getMcpMentionToken();
+      });
+      mcpBox.append(mcpLbl, mcpInput);
+      catsEl.append(catTabsEl, mcpBox);
+
       const listEl = document.createElement('div');
       listEl.className = 'gaa-pp-list';
 
       const foot = document.createElement('div');
       foot.className = 'gaa-pp-foot';
       const footLeft = document.createElement('span');
-      footLeft.textContent = '空输入框点击弹出（打字自动收起）· 点击填入 · Shift+点直接发送 · Esc 关闭';
+      footLeft.textContent = '点击/Enter 填入 · Shift 直发 · {{mcp}} 自动替换 · // 查路径';
       const footRight = document.createElement('span');
-      footRight.textContent = '点击 ⚙️ 可增删改/导入导出';
+      footRight.textContent = '滚动查看更多 · Esc 关闭';
       foot.append(footLeft, footRight);
 
       promptPickerEl.append(top, catsEl, listEl, foot);
     }
 
     searchInput.value = promptPickerQuery;
+    const mcpInputEl = promptPickerEl.querySelector('.gaa-pp-mcp-input');
+    if (mcpInputEl && document.activeElement !== mcpInputEl) {
+      mcpInputEl.value = getMcpMentionToken();
+    }
     renderPromptPickerCatsAndList();
     if (focusSearch) {
       window.setTimeout(() => {
@@ -5307,7 +5990,7 @@
     if (!promptPickerEl) {
       return;
     }
-    const catsEl = promptPickerEl.querySelector('.gaa-pp-cats');
+    const catsEl = promptPickerEl.querySelector('.gaa-pp-cat-tabs') || promptPickerEl.querySelector('.gaa-pp-cats');
     if (catsEl) {
       catsEl.replaceChildren();
       for (const cat of getPromptCategories()) {
@@ -5372,7 +6055,7 @@
       }
       const titleSpan = document.createElement('span');
       titleSpan.className = 'gaa-pp-title';
-      titleSpan.textContent = `${item.pinned ? '📌 ' : ''}${item.title}`;
+      titleSpan.textContent = `${item.pinned ? '📌 ' : ''}${resolveMcpPlaceholders(item.title)}`;
       head.appendChild(titleSpan);
 
       if (item.category) {
@@ -5397,7 +6080,9 @@
 
       const preview = document.createElement('div');
       preview.className = 'gaa-pp-preview';
-      preview.textContent = item.content.replace(/\s+/g, ' ').trim();
+      const summaryText = buildPromptSummary(item);
+      preview.textContent = summaryText;
+      row.title = summaryText;
 
       main.append(head, preview);
       row.appendChild(main);
@@ -5479,6 +6164,7 @@
             title,
             category: String(item.category || '常用').trim() || '常用',
             shortcut: String(item.shortcut || '').trim(),
+            summary: String(item.summary || '').trim(),
             content: String(item.content),
             pinned: Boolean(item.pinned),
             autoSend: Boolean(item.autoSend),
@@ -5685,7 +6371,7 @@
         const preview = document.createElement('div');
         preview.style.cssText =
           'font-size:11px;color:#9aa0a6;white-space:pre-wrap;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;line-height:1.45;';
-        preview.textContent = item.content;
+        preview.textContent = item.summary ? `${item.summary}\n${item.content}` : item.content;
 
         row.append(topLine, preview);
         listEl.appendChild(row);
@@ -5717,9 +6403,16 @@
     const titleInput = document.createElement('input');
     titleInput.type = 'text';
     titleInput.className = 'gaa-pm-input';
-    titleInput.placeholder = '标题（例如：论文审稿 / 深度分析 / @Mac 执行）';
+    titleInput.placeholder = '标题（例如：论文审稿 / 深度分析 / {{mcp}} 执行）';
     titleInput.value = editingItem ? editingItem.title : '';
     titleInput.addEventListener('keydown', (e) => e.stopPropagation());
+
+    const summaryInput = document.createElement('input');
+    summaryInput.type = 'text';
+    summaryInput.className = 'gaa-pm-input';
+    summaryInput.placeholder = '一句话简介（可选，选词列表优先显示这句摘要）';
+    summaryInput.value = editingItem ? editingItem.summary || '' : '';
+    summaryInput.addEventListener('keydown', (e) => e.stopPropagation());
 
     const metaRow = document.createElement('div');
     metaRow.style.cssText = 'display:grid;grid-template-columns:1fr 1fr;gap:6px;';
@@ -5734,7 +6427,7 @@
     const scInput = document.createElement('input');
     scInput.type = 'text';
     scInput.className = 'gaa-pm-input';
-    scInput.placeholder = '快捷关键词（可选，如 mac / rev）';
+    scInput.placeholder = '快捷关键词（可选，如 mcp / rev）';
     scInput.value = editingItem ? editingItem.shortcut : '';
     scInput.addEventListener('keydown', (e) => e.stopPropagation());
 
@@ -5743,7 +6436,7 @@
     const contentArea = document.createElement('textarea');
     contentArea.className = 'gaa-pm-textarea';
     contentArea.placeholder =
-      '输入完整提示词内容（支持多行；可用 {{cursor}} 标记插入后光标停留位置）...';
+      '输入完整提示词内容（支持多行；可用 {{mcp}} 代表当前 MCP 名称，{{cursor}} 标记插入后光标位置）...';
     contentArea.value = editingItem ? editingItem.content : '';
     contentArea.addEventListener('keydown', (e) => e.stopPropagation());
 
@@ -5787,6 +6480,7 @@
         editingItem.title = title;
         editingItem.category = catInput.value.trim() || '常用';
         editingItem.shortcut = scInput.value.trim();
+        editingItem.summary = summaryInput.value.trim();
         editingItem.content = content;
         editingItem.pinned = pinChk.checked;
         editingItem.autoSend = sendChk.checked;
@@ -5797,6 +6491,7 @@
           title,
           category: catInput.value.trim() || '常用',
           shortcut: scInput.value.trim(),
+          summary: summaryInput.value.trim(),
           content,
           pinned: pinChk.checked,
           autoSend: sendChk.checked,
@@ -5826,9 +6521,9 @@
     const tip = document.createElement('div');
     tip.style.cssText = 'font-size:11px;color:#9aa0a6;line-height:1.5;margin-top:2px;';
     tip.textContent =
-      '💡 使用技巧：在 Gemini 输入框内快速连按两次空格（Space ×2）即可唤出快捷选词菜单；支持跨标签页实时同步，建议定期导出 JSON 备份。';
+      '💡 使用技巧：空输入框点击自动弹出菜单，输入 // 可搜索常用项目路径；模板用 {{mcp}} 自动匹配当前 MCP 名称，建议定期导出 JSON 备份。';
 
-    form.append(formTitle, titleInput, metaRow, contentArea, checks, formBtns, tip);
+    form.append(formTitle, titleInput, summaryInput, metaRow, contentArea, checks, formBtns, tip);
     rightCol.appendChild(form);
 
     body.append(leftCol, rightCol);
@@ -5915,6 +6610,109 @@
   function getUrlAccountIndex() {
     const m = (location.pathname || '').match(/\/u\/(\d+)/);
     return m ? m[1] : '0';
+  }
+
+  function resolveQuotaAccountAuthuser(idx, acc) {
+    if (acc && acc.authuser !== undefined && acc.authuser !== null && /^\d+$/.test(String(acc.authuser).trim())) {
+      return String(acc.authuser).trim();
+    }
+    if (idx !== undefined && idx !== null && /^\d+$/.test(String(idx).trim())) {
+      return String(idx).trim();
+    }
+    return null;
+  }
+
+  function buildQuotaAccountNewChatUrl(idx, acc) {
+    const slot = resolveQuotaAccountAuthuser(idx, acc);
+    if (slot !== null) {
+      return `https://gemini.google.com/u/${slot}/app`;
+    }
+    const email = typeof acc?.email === 'string' ? acc.email.trim() : '';
+    if (email && email.includes('@')) {
+      return `https://gemini.google.com/app?authuser=${encodeURIComponent(email)}`;
+    }
+    return 'https://gemini.google.com/app';
+  }
+
+  function getQuotaTierMeta(tier) {
+    const t = String(tier || '').trim().toUpperCase();
+    if (
+      t === 'TIER0' ||
+      t === 'FREE' ||
+      t === 'STANDARD' ||
+      t === 'BASIC' ||
+      t === 'NORMAL' ||
+      t === 'HELIUM' ||
+      t === 'TIER_HELIUM'
+    ) {
+      return {
+        kind: 'free',
+        label: '普通',
+        badgeText: '普通',
+        paid: false,
+        title: '普通免费账号',
+      };
+    }
+    if (t.includes('NEON') || t.includes('ULTRA')) {
+      return {
+        kind: 'ultra',
+        label: 'ULTRA',
+        badgeText: '✦ ULTRA',
+        paid: true,
+        title: 'Google AI Ultra 订阅账号',
+      };
+    }
+    if (
+      t === 'TIER1' ||
+      t === 'TIER2' ||
+      t === 'PRO' ||
+      t === 'ADVANCED' ||
+      t === 'STANDARD_PAID' ||
+      t === 'PLUS' ||
+      t.startsWith('TIER')
+    ) {
+      return {
+        kind: 'pro',
+        label: 'PRO',
+        badgeText: '✦ PRO',
+        paid: true,
+        title: 'Google AI Pro 订阅账号',
+      };
+    }
+    return {
+      kind: 'free',
+      label: '未知',
+      badgeText: '未知',
+      paid: false,
+      title: '未识别订阅等级',
+    };
+  }
+
+  function pickBestSwitchAccount(curIdx) {
+    let best = null;
+    for (const [idx, acc] of Object.entries(quotaAccountsData || {})) {
+      if (idx === curIdx || !acc || !Array.isArray(acc.pools) || acc.pools.length === 0) {
+        continue;
+      }
+      const { fiveH, weekly } = extractPoolsFromAccount(acc);
+      const p5 = typeof fiveH?.displayPercent === 'number' ? fiveH.displayPercent : 0;
+      const pw = typeof weekly?.displayPercent === 'number' ? weekly.displayPercent : 0;
+      if (p5 >= 98 || pw >= 98) {
+        continue;
+      }
+      const meta = getQuotaTierMeta(acc.tier);
+      const tierRank = meta.kind === 'ultra' ? 3 : meta.kind === 'pro' ? 2 : 1;
+      const maxUsed = Math.max(p5, pw);
+      const candidate = { idx, acc, meta, tierRank, maxUsed, p5, pw };
+      if (
+        !best ||
+        candidate.tierRank > best.tierRank ||
+        (candidate.tierRank === best.tierRank && candidate.maxUsed < best.maxUsed)
+      ) {
+        best = candidate;
+      }
+    }
+    return best;
   }
 
   function formatQuotaCountdown(resetTimeMs) {
@@ -6165,9 +6963,32 @@
           resetTime: resetDate ? resetDate.getTime() : null,
         };
       });
+      const pickBool = (k) => {
+        const bm = html.match(new RegExp(`\\\\?"${k}\\\\?":(true|false)`, 'i'));
+        return bm ? bm[1].toLowerCase() === 'true' : null;
+      };
+      const isNeon = pickBool('isTierNeonConsumerAccount') === true || pickBool('canSeeTierNeonLogo') === true;
+      const isTier2 = pickBool('isTier2ConsumerAccount') === true;
+      const isTier1 = pickBool('isTier1ConsumerAccount') === true;
+      const isHelium = pickBool('canSeeTierHeliumLogo') === true;
+      const canUp1 = pickBool('canUpgradeToTier1Subscription');
+      let effTier = info.subscriptionTier || 'Standard';
+      if (isNeon) effTier = 'TIER_NEON';
+      else if (isTier2) effTier = 'TIER2';
+      else if (isTier1) effTier = 'TIER1';
+      else if (isHelium) effTier = 'TIER_HELIUM';
+      else if (
+        (pickBool('isTier1ConsumerAccount') === false &&
+          pickBool('isTier2ConsumerAccount') === false &&
+          pickBool('isTierNeonConsumerAccount') === false) ||
+        canUp1 === true
+      ) {
+        effTier = 'TIER0';
+      }
       return {
+        authuser: String(accountIndex),
         email,
-        tier: info.subscriptionTier || 'Standard',
+        tier: effTier,
         pools,
         lastUpdated: Date.now(),
       };
@@ -6178,6 +6999,11 @@
 
   function saveQuotaCache() {
     try {
+      for (const [idxKey, acc] of Object.entries(quotaAccountsData || {})) {
+        if (acc && typeof acc === 'object' && acc.authuser === undefined && /^\d+$/.test(String(idxKey))) {
+          acc.authuser = String(idxKey);
+        }
+      }
       localStorage.setItem(
         STORAGE_QUOTA_CACHE_KEY,
         JSON.stringify({ _timestamp: quotaLastFetchAt || Date.now(), data: quotaAccountsData })
@@ -6357,12 +7183,20 @@
       if (b === curIdx) return 1;
       return Number(a) - Number(b);
     });
+    const paidCount = keys.filter((idx) => getQuotaTierMeta(quotaAccountsData[idx]?.tier).paid).length;
+    const bestSwitch = pickBestSwitchAccount(curIdx);
+    const curQuotaExhausted = detectQuotaBanner().exhausted;
 
     const header = document.createElement('div');
     header.className = 'gaa-section-title';
     const hLeft = document.createElement('span');
     hLeft.style.cssText = 'display:inline-flex;align-items:center;gap:5px;color:#e8eaed;font-size:12px;';
-    hLeft.append(createSvgIcon('sparkles', 13), document.createTextNode(`多账号额度（共 ${keys.length} 个）`));
+    hLeft.append(
+      createSvgIcon('sparkles', 13),
+      document.createTextNode(
+        keys.length > 0 ? `多账号额度（${paidCount}/${keys.length} Pro+）` : '多账号额度（共 0 个）'
+      )
+    );
 
     const hOps = document.createElement('span');
     hOps.style.cssText = 'display:inline-flex;align-items:center;gap:5px;';
@@ -6395,6 +7229,38 @@
     header.append(hLeft, hOps);
     quotaPopoverEl.appendChild(header);
 
+    if (curQuotaExhausted) {
+      const limitBanner = document.createElement('div');
+      limitBanner.className = 'gaa-q-limit-banner';
+      const limitTxt = document.createElement('span');
+      limitTxt.textContent = bestSwitch
+        ? `当前账号已限额，建议切换至 u/${bestSwitch.idx}（余量足）`
+        : '当前账号已限额，已熔断自动续跑';
+      limitBanner.appendChild(limitTxt);
+
+      const actionBtn = document.createElement('button');
+      actionBtn.type = 'button';
+      actionBtn.className = 'gaa-btn active';
+      actionBtn.style.cssText = 'white-space:nowrap;flex-shrink:0;';
+      if (bestSwitch) {
+        actionBtn.textContent = `切 u/${bestSwitch.idx} ↗`;
+        actionBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          window.open(buildQuotaAccountNewChatUrl(bestSwitch.idx, bestSwitch.acc), '_blank', 'noopener,noreferrer');
+          closeQuotaPopover();
+        });
+      } else {
+        actionBtn.textContent = quotaFetchInFlight ? '探测中…' : '扫描其他号';
+        actionBtn.disabled = quotaFetchInFlight;
+        actionBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          loadAllQuotaAccounts(true, false);
+        });
+      }
+      limitBanner.appendChild(actionBtn);
+      quotaPopoverEl.appendChild(limitBanner);
+    }
+
     if (keys.length === 0) {
       const empty = document.createElement('div');
       empty.style.cssText = 'padding:18px 8px;text-align:center;color:#9aa0a6;font-size:11px;';
@@ -6406,20 +7272,64 @@
     for (const idx of keys) {
       const acc = quotaAccountsData[idx];
       const isCur = idx === curIdx;
+      const isBest = Boolean(bestSwitch && bestSwitch.idx === idx);
+      const tierMeta = getQuotaTierMeta(acc.tier);
       const { fiveH, weekly } = extractPoolsFromAccount(acc);
+      const newChatUrl = buildQuotaAccountNewChatUrl(idx, acc);
+      const accountLabel = acc.email || `Account #${idx}`;
 
       const card = document.createElement('div');
-      card.className = `gaa-q-card ${isCur ? 'current' : ''}`;
+      card.className = `gaa-q-card ${isCur ? 'current' : ''} ${isBest ? 'recommended' : ''} ${tierMeta.paid ? '' : 'non-paid'}`.trim();
+      card.title = `点击开启该账号新对话（${accountLabel} · ${tierMeta.title}）`;
+      card.setAttribute('role', 'button');
+      card.tabIndex = 0;
+      const openAccountNewChat = () => {
+        window.open(newChatUrl, '_blank', 'noopener,noreferrer');
+        closeQuotaPopover();
+      };
+      card.addEventListener('click', (e) => {
+        if (e.target && e.target.closest('a, button, input, textarea, select')) {
+          return;
+        }
+        const sel = window.getSelection ? window.getSelection() : null;
+        if (sel && String(sel).trim().length > 0) {
+          return;
+        }
+        e.stopPropagation();
+        openAccountNewChat();
+      });
+      card.addEventListener('keydown', (e) => {
+        if (e.target !== card) return;
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          e.stopPropagation();
+          openAccountNewChat();
+        }
+      });
 
       const head = document.createElement('div');
       head.className = 'gaa-q-card-head';
       const emailSpan = document.createElement('span');
       emailSpan.className = 'gaa-q-email';
-      emailSpan.textContent = acc.email || `Account #${idx}`;
-      emailSpan.title = `${acc.email || ''} (/u/${idx})`;
+      emailSpan.textContent = accountLabel;
+      emailSpan.title = `${acc.email || ''} (/u/${idx}) · 点击开启该账号新对话`;
 
       const rightTags = document.createElement('span');
       rightTags.style.cssText = 'display:inline-flex;align-items:center;gap:4px;flex-shrink:0;';
+
+      const tierTag = document.createElement('span');
+      tierTag.className = `gaa-q-tier ${tierMeta.kind}`;
+      tierTag.textContent = tierMeta.badgeText;
+      tierTag.title = tierMeta.title;
+      rightTags.appendChild(tierTag);
+
+      if (isBest) {
+        const recTag = document.createElement('span');
+        recTag.className = 'gaa-pp-tag send';
+        recTag.textContent = '✨推荐';
+        rightTags.appendChild(recTag);
+      }
+
       const idxTag = document.createElement('span');
       idxTag.className = 'gaa-pp-tag';
       idxTag.textContent = isCur ? `当前 · u/${idx}` : `u/${idx}`;
@@ -6427,13 +7337,17 @@
 
       if (!isCur) {
         const openLink = document.createElement('a');
-        openLink.href = `/u/${idx}/app`;
+        openLink.href = newChatUrl;
         openLink.target = '_blank';
         openLink.rel = 'noopener noreferrer';
         openLink.className = 'gaa-icon-btn';
         openLink.style.cssText = 'text-decoration:none;';
         openLink.textContent = '↗';
-        openLink.title = `在新标签页打开 ${acc.email || `u/${idx}`}`;
+        openLink.title = `在新标签页开启 ${acc.email || `u/${idx}`} 新对话`;
+        openLink.addEventListener('click', (e) => {
+          e.stopPropagation();
+          closeQuotaPopover();
+        });
         rightTags.appendChild(openLink);
       }
 
@@ -6530,17 +7444,927 @@
     });
   }
 
+  // ==================== 模块 10：// 快捷项目 / 路径选择器（纯浏览器本地存储） ====================
+  function extractProjectNameFromPath(rawPath) {
+    const cleaned = String(rawPath || '')
+      .trim()
+      .replace(/[\\/]+$/, '');
+    if (!cleaned) return '未命名路径';
+    const parts = cleaned.split(/[\\/]+/).filter(Boolean);
+    return parts.length > 0 ? parts[parts.length - 1] : cleaned;
+  }
+
+  function loadCustomProjects() {
+    try {
+      const raw = localStorage.getItem(STORAGE_PROJECTS_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          customProjects = parsed
+            .filter((p) => p && typeof p.path === 'string' && p.path.trim())
+            .map((p, i) => {
+              const pathStr = String(p.path).trim();
+              return {
+                id: p.id || `pj_${Date.now()}_${i}`,
+                name: String(p.name || '').trim() || extractProjectNameFromPath(pathStr),
+                path: pathStr,
+                tags: String(p.tags || '').trim(),
+                useCount: Number(p.useCount) || 0,
+                lastUsedAt: Number(p.lastUsedAt) || 0,
+              };
+            });
+          return;
+        }
+      }
+    } catch (_) {}
+    customProjects = [];
+  }
+
+  function saveCustomProjects() {
+    try {
+      localStorage.setItem(STORAGE_PROJECTS_KEY, JSON.stringify(customProjects));
+    } catch (_) {}
+  }
+
+  function scoreProjectMatch(item, query) {
+    if (!query) return 1;
+    const q = query.toLowerCase();
+    const name = (item.name || '').toLowerCase();
+    const path = (item.path || '').toLowerCase();
+    const tags = (item.tags || '').toLowerCase();
+    if (name === q) return 100;
+    if (name.startsWith(q)) return 80;
+    if (name.includes(q)) return 60;
+    if (tags.includes(q)) return 50;
+    if (path.includes(q)) return 40;
+    // 子序列模糊匹配（如输入 ga 匹配 gemini-agent）
+    let qi = 0;
+    const hay = `${name} ${path}`;
+    for (let i = 0; i < hay.length && qi < q.length; i += 1) {
+      if (hay[i] === q[qi]) qi += 1;
+    }
+    return qi === q.length ? 20 : 0;
+  }
+
+  function getFilteredProjects(query) {
+    const q = String(query || '').trim();
+    const scored = [];
+    for (const item of customProjects) {
+      const sc = scoreProjectMatch(item, q);
+      if (sc > 0) {
+        scored.push({ item, sc });
+      }
+    }
+    scored.sort((a, b) => {
+      if (q && b.sc !== a.sc) return b.sc - a.sc;
+      if ((b.item.useCount || 0) !== (a.item.useCount || 0)) {
+        return (b.item.useCount || 0) - (a.item.useCount || 0);
+      }
+      return (b.item.lastUsedAt || 0) - (a.item.lastUsedAt || 0);
+    });
+    return scored.map((s) => s.item);
+  }
+
+  function getTextBeforeCaretInEditor(editor) {
+    if (!editor) return '';
+    try {
+      if (editor.tagName === 'TEXTAREA' || editor.tagName === 'INPUT') {
+        const pos = typeof editor.selectionStart === 'number' ? editor.selectionStart : editor.value.length;
+        return editor.value.slice(0, pos);
+      }
+      const sel = window.getSelection();
+      if (!sel || sel.rangeCount === 0) return '';
+      const range = sel.getRangeAt(0);
+      if (!editor.contains(range.startContainer)) return '';
+      const pre = range.cloneRange();
+      pre.selectNodeContents(editor);
+      pre.setEnd(range.startContainer, range.startOffset);
+      return pre.toString().replace(/\u200B/g, '');
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function replaceProjectTriggerInEditor(editor, triggerToken, insertText) {
+    if (!editor) return false;
+    const tokLen = String(triggerToken || '').length;
+    try {
+      editor.focus();
+      if (editor.tagName === 'TEXTAREA' || editor.tagName === 'INPUT') {
+        const pos = typeof editor.selectionStart === 'number' ? editor.selectionStart : editor.value.length;
+        const val = editor.value;
+        const start = tokLen > 0 && val.slice(Math.max(0, pos - tokLen), pos) === triggerToken ? pos - tokLen : pos;
+        editor.value = val.slice(0, start) + insertText + val.slice(pos);
+        const caret = start + insertText.length;
+        editor.setSelectionRange(caret, caret);
+        editor.dispatchEvent(new Event('input', { bubbles: true }));
+        editor.dispatchEvent(new Event('change', { bubbles: true }));
+        return true;
+      }
+
+      const sel = window.getSelection();
+      if (sel && sel.rangeCount > 0) {
+        const range = sel.getRangeAt(0);
+        if (editor.contains(range.startContainer)) {
+          if (tokLen > 0 && range.startContainer.nodeType === Node.TEXT_NODE) {
+            const container = range.startContainer;
+            const offset = range.startOffset;
+            const before = (container.textContent || '').slice(0, offset);
+            if (before.endsWith(triggerToken)) {
+              const delRange = document.createRange();
+              delRange.setStart(container, offset - tokLen);
+              delRange.setEnd(container, offset);
+              sel.removeAllRanges();
+              sel.addRange(delRange);
+              const ok = document.execCommand('insertText', false, insertText);
+              if (!ok) {
+                delRange.deleteContents();
+                const tn = document.createTextNode(insertText);
+                delRange.insertNode(tn);
+                const after = document.createRange();
+                after.setStartAfter(tn);
+                after.collapse(true);
+                sel.removeAllRanges();
+                sel.addRange(after);
+                editor.dispatchEvent(
+                  new InputEvent('input', {
+                    bubbles: true,
+                    cancelable: true,
+                    inputType: 'insertText',
+                    data: insertText,
+                  })
+                );
+              }
+              editor.classList.remove('ql-blank');
+              return true;
+            }
+          }
+          const ok = document.execCommand('insertText', false, insertText);
+          if (ok) {
+            editor.classList.remove('ql-blank');
+            return true;
+          }
+        }
+      }
+      // 选区失效时的温和回退（追加到末尾）
+      const existing = getEditorRawText(editor);
+      if (tokLen > 0 && existing.endsWith(triggerToken)) {
+        setEditorText(editor, existing.slice(0, -tokLen) + insertText);
+      } else if (!existing) {
+        setEditorText(editor, insertText);
+      } else {
+        const sep = existing.endsWith(' ') || existing.endsWith('\n') ? '' : ' ';
+        setEditorText(editor, `${existing}${sep}${insertText}`);
+      }
+      placeCaretAtEnd(editor);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function ensureProjectUI() {
+    ensureUI();
+    if (!uiRoot) return;
+    if (!projectPickerEl) {
+      projectPickerEl = document.createElement('div');
+      projectPickerEl.id = 'gemini-aa-project-picker';
+      uiRoot.appendChild(projectPickerEl);
+    }
+    if (!projectManagerEl) {
+      projectManagerEl = document.createElement('div');
+      projectManagerEl.id = 'gemini-aa-project-modal';
+      projectManagerEl.addEventListener('click', (e) => {
+        if (e.target === projectManagerEl) {
+          closeProjectManager();
+        }
+      });
+      uiRoot.appendChild(projectManagerEl);
+    }
+  }
+
+  function positionProjectPicker() {
+    if (!projectPickerEl || !projectPickerOpen) return;
+    const anchor =
+      document.querySelector('input-area-v2, .input-area-container, rich-textarea') || getEditor();
+    if (anchor) {
+      const rect = anchor.getBoundingClientRect();
+      if (rect.width > 120 && rect.top > 80 && rect.top < window.innerHeight) {
+        const bottomPx = Math.max(96, Math.round(window.innerHeight - rect.top + 14));
+        const centerX = Math.round(rect.left + rect.width / 2);
+        projectPickerEl.style.bottom = `${bottomPx}px`;
+        projectPickerEl.style.left = `${centerX}px`;
+        projectPickerEl.style.transform = 'translateX(-50%)';
+        projectPickerEl.style.width = `${Math.min(540, Math.max(320, Math.round(rect.width)))}px`;
+        return;
+      }
+    }
+    projectPickerEl.style.bottom = '130px';
+    projectPickerEl.style.left = '50%';
+    projectPickerEl.style.transform = 'translateX(-50%)';
+  }
+
+  function openProjectPicker(editor, query = '', matchToken = '') {
+    ensureProjectUI();
+    if (!projectPickerEl) return;
+    closePromptPicker(false);
+    projectPickerEditor = editor || getEditor();
+    projectPickerQuery = query;
+    projectPickerMatchToken = matchToken;
+    projectPickerActiveIdx = 0;
+    projectPickerOpen = true;
+    if (document.documentElement?.dataset) {
+      document.documentElement.dataset.gaProjectPickerOpen = '1';
+    }
+    projectPickerEl.classList.add('open');
+    renderProjectPicker();
+    positionProjectPicker();
+  }
+
+  function closeProjectPicker(refocusEditor) {
+    if (!projectPickerOpen) return;
+    projectPickerOpen = false;
+    projectPickerMatchToken = '';
+    if (document.documentElement?.dataset) {
+      delete document.documentElement.dataset.gaProjectPickerOpen;
+    }
+    if (projectPickerEl) {
+      projectPickerEl.classList.remove('open');
+    }
+    if (refocusEditor && projectPickerEditor) {
+      try {
+        projectPickerEditor.focus();
+      } catch (_) {}
+    }
+  }
+
+  function selectProjectItem(item) {
+    if (!item) return;
+    const editor = projectPickerEditor || getEditor();
+    const triggerTok = projectPickerMatchToken;
+    const prefix = settings.projectInsertPrefix || '';
+    const insertText = `${prefix}${item.path} `;
+    item.useCount = (Number(item.useCount) || 0) + 1;
+    item.lastUsedAt = Date.now();
+    saveCustomProjects();
+    closeProjectPicker(false);
+    if (editor) {
+      replaceProjectTriggerInEditor(editor, triggerTok, insertText);
+    }
+  }
+
+  function renderProjectPicker() {
+    if (!projectPickerEl || !projectPickerOpen) return;
+    projectPickerEl.replaceChildren();
+
+    const top = document.createElement('div');
+    top.className = 'gaa-pp-top';
+    const title = document.createElement('span');
+    title.style.cssText = 'font-weight:600;color:#81c995;white-space:nowrap;';
+    title.textContent = projectPickerQuery ? `📁 //${projectPickerQuery}` : '📁 常用项目 / 路径';
+
+    const countTag = document.createElement('span');
+    countTag.className = 'gaa-pp-tag';
+    countTag.textContent = `${customProjects.length} 个`;
+
+    const rightOps = document.createElement('span');
+    rightOps.style.cssText = 'margin-left:auto;display:inline-flex;align-items:center;gap:5px;';
+    const mgrBtn = document.createElement('button');
+    mgrBtn.type = 'button';
+    mgrBtn.className = 'gaa-btn active';
+    mgrBtn.textContent = '+ 添加 / 管理';
+    mgrBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      closeProjectPicker(false);
+      openProjectManager();
+    });
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'gaa-icon-btn';
+    closeBtn.textContent = '×';
+    closeBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      closeProjectPicker(true);
+    });
+    rightOps.append(mgrBtn, closeBtn);
+    top.append(title, countTag, rightOps);
+
+    const listEl = document.createElement('div');
+    listEl.className = 'gaa-pp-list';
+    const items = getFilteredProjects(projectPickerQuery);
+    if (items.length === 0) {
+      const empty = document.createElement('div');
+      empty.style.cssText = 'padding:16px 12px;text-align:center;color:#9aa0a6;display:flex;flex-direction:column;gap:8px;align-items:center;';
+      const msg = document.createElement('span');
+      msg.textContent =
+        customProjects.length === 0
+          ? '尚未添加常用项目或目录路径（支持一次批量粘贴多行路径）'
+          : `没有匹配「${projectPickerQuery}」的路径`;
+      const addBtn = document.createElement('button');
+      addBtn.type = 'button';
+      addBtn.className = 'gaa-btn active';
+      addBtn.textContent = '+ 添加常用项目路径';
+      addBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        closeProjectPicker(false);
+        openProjectManager();
+      });
+      empty.append(msg, addBtn);
+      listEl.appendChild(empty);
+    } else {
+      if (projectPickerActiveIdx >= items.length) {
+        projectPickerActiveIdx = Math.max(0, items.length - 1);
+      }
+      items.forEach((item, idx) => {
+        const row = document.createElement('div');
+        row.className = `gaa-pp-item ${idx === projectPickerActiveIdx ? 'active' : ''}`;
+        row.addEventListener('mouseenter', () => {
+          projectPickerActiveIdx = idx;
+          [...listEl.children].forEach((c, ci) => c.classList.toggle('active', ci === idx));
+        });
+        row.addEventListener('mousedown', (e) => e.preventDefault());
+        row.addEventListener('click', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          selectProjectItem(item);
+        });
+
+        const main = document.createElement('div');
+        main.className = 'gaa-pp-item-main';
+        const head = document.createElement('div');
+        head.className = 'gaa-pp-item-head';
+        if (idx < 9) {
+          const idxSpan = document.createElement('span');
+          idxSpan.className = 'gaa-pp-idx';
+          idxSpan.textContent = String(idx + 1);
+          head.appendChild(idxSpan);
+        }
+        const nameSpan = document.createElement('span');
+        nameSpan.className = 'gaa-pp-title';
+        nameSpan.textContent = item.name;
+        head.appendChild(nameSpan);
+        if (item.tags) {
+          const tTag = document.createElement('span');
+          tTag.className = 'gaa-pp-tag';
+          tTag.textContent = item.tags;
+          head.appendChild(tTag);
+        }
+        if (item.useCount > 0) {
+          const uTag = document.createElement('span');
+          uTag.className = 'gaa-pp-tag send';
+          uTag.textContent = `×${item.useCount}`;
+          head.appendChild(uTag);
+        }
+
+        const pathDiv = document.createElement('div');
+        pathDiv.className = 'gaa-pj-path';
+        pathDiv.textContent = item.path;
+        pathDiv.title = item.path;
+
+        main.append(head, pathDiv);
+        row.appendChild(main);
+        listEl.appendChild(row);
+        if (idx === projectPickerActiveIdx) {
+          try {
+            row.scrollIntoView({ block: 'nearest' });
+          } catch (_) {}
+        }
+      });
+    }
+
+    const foot = document.createElement('div');
+    foot.className = 'gaa-pp-foot';
+    const fLeft = document.createElement('span');
+    fLeft.textContent = `↑↓ 选择 · Enter/Tab 插入「${settings.projectInsertPrefix || ''}<路径>」`;
+    const fRight = document.createElement('span');
+    fRight.textContent = 'Esc 关闭';
+    foot.append(fLeft, fRight);
+
+    projectPickerEl.append(top, listEl, foot);
+  }
+
+  function openProjectManager(editId) {
+    ensureProjectUI();
+    if (!projectManagerEl) return;
+    projectManagerOpen = true;
+    projectManagerEditingId = editId || null;
+    projectManagerEl.classList.add('open');
+    renderProjectManager();
+  }
+
+  function closeProjectManager() {
+    projectManagerOpen = false;
+    projectManagerEditingId = null;
+    if (projectManagerEl) {
+      projectManagerEl.classList.remove('open');
+    }
+    if (popoverOpen) {
+      renderPopover();
+    }
+  }
+
+  function exportCustomProjectsJson() {
+    const payload = JSON.stringify(customProjects, null, 2);
+    const blob = new Blob([payload], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    const d = new Date();
+    const stamp = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
+    a.href = url;
+    a.download = `gemini-projects-${stamp}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  function renderProjectManager() {
+    if (!projectManagerEl || !projectManagerOpen) return;
+    projectManagerEl.replaceChildren();
+
+    const card = document.createElement('div');
+    card.className = 'gaa-pm-card';
+    card.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        closeProjectManager();
+      }
+    });
+
+    const header = document.createElement('div');
+    header.className = 'gaa-pm-header';
+    const hTitle = document.createElement('div');
+    hTitle.style.cssText = 'font-weight:700;font-size:14px;display:flex;align-items:center;gap:8px;';
+    hTitle.textContent = `📁 // 快捷项目路径库（共 ${customProjects.length} 个）`;
+
+    const hOps = document.createElement('div');
+    hOps.style.cssText = 'display:flex;align-items:center;gap:6px;flex-wrap:wrap;';
+
+    const newBtn = document.createElement('button');
+    newBtn.type = 'button';
+    newBtn.className = 'gaa-btn active';
+    newBtn.textContent = '+ 新建';
+    newBtn.addEventListener('click', () => {
+      projectManagerEditingId = null;
+      renderProjectManager();
+    });
+
+    const batchBtn = document.createElement('button');
+    batchBtn.type = 'button';
+    batchBtn.className = 'gaa-btn';
+    batchBtn.textContent = '📋 批量粘贴路径';
+    batchBtn.title = '每行粘贴一个本地路径，自动提取末级文件夹名并去重导入';
+    batchBtn.addEventListener('click', () => {
+      const raw = window.prompt(
+        '请粘贴多个项目路径（每行一条，支持 Mac/Linux/Windows 路径），自动取末级目录名：'
+      );
+      if (!raw) return;
+      const lines = raw
+        .split(/\r?\n/)
+        .map((s) => s.trim().replace(/^["']|["']$/g, ''))
+        .filter(Boolean);
+      const existing = new Set(customProjects.map((p) => p.path));
+      let added = 0;
+      for (const p of lines) {
+        if (existing.has(p)) continue;
+        existing.add(p);
+        customProjects.push({
+          id: `pj_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          name: extractProjectNameFromPath(p),
+          path: p,
+          tags: '',
+          useCount: 0,
+          lastUsedAt: 0,
+        });
+        added += 1;
+      }
+      if (added > 0) {
+        saveCustomProjects();
+        renderProjectManager();
+      }
+      alert(`已新增 ${added} 个项目路径（重复路径已自动跳过）。`);
+    });
+
+    const exportBtn = document.createElement('button');
+    exportBtn.type = 'button';
+    exportBtn.className = 'gaa-btn';
+    exportBtn.textContent = '📤 导出';
+    exportBtn.addEventListener('click', exportCustomProjectsJson);
+
+    const importInput = document.createElement('input');
+    importInput.type = 'file';
+    importInput.accept = '.json,application/json';
+    importInput.style.display = 'none';
+    importInput.addEventListener('change', () => {
+      const f = importInput.files && importInput.files[0];
+      if (!f) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        try {
+          const parsed = JSON.parse(String(reader.result || '[]'));
+          if (!Array.isArray(parsed)) {
+            alert('导入失败：JSON 顶层必须是数组。');
+            return;
+          }
+          const existing = new Set(customProjects.map((x) => x.path));
+          let added = 0;
+          for (const item of parsed) {
+            if (!item || typeof item.path !== 'string' || !item.path.trim()) continue;
+            const pStr = item.path.trim();
+            if (existing.has(pStr)) continue;
+            existing.add(pStr);
+            customProjects.push({
+              id: `pj_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              name: String(item.name || '').trim() || extractProjectNameFromPath(pStr),
+              path: pStr,
+              tags: String(item.tags || '').trim(),
+              useCount: Number(item.useCount) || 0,
+              lastUsedAt: Number(item.lastUsedAt) || 0,
+            });
+            added += 1;
+          }
+          saveCustomProjects();
+          renderProjectManager();
+          alert(`导入完成：新增 ${added} 个路径。`);
+        } catch (err) {
+          alert(`导入失败：${err?.message || 'JSON 解析错误'}`);
+        }
+      };
+      reader.readAsText(f, 'utf-8');
+      importInput.value = '';
+    });
+
+    const importBtn = document.createElement('button');
+    importBtn.type = 'button';
+    importBtn.className = 'gaa-btn';
+    importBtn.textContent = '📥 导入';
+    importBtn.addEventListener('click', () => importInput.click());
+
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'gaa-btn';
+    closeBtn.textContent = '关闭';
+    closeBtn.addEventListener('click', closeProjectManager);
+
+    hOps.append(newBtn, batchBtn, exportBtn, importBtn, importInput, closeBtn);
+    header.append(hTitle, hOps);
+    card.appendChild(header);
+
+    const body = document.createElement('div');
+    body.className = 'gaa-pm-body';
+
+    const leftCol = document.createElement('div');
+    leftCol.className = 'gaa-pm-col';
+    const searchBox = document.createElement('input');
+    searchBox.type = 'text';
+    searchBox.className = 'gaa-pm-input';
+    searchBox.placeholder = '搜索项目名、路径或标签...';
+    searchBox.value = projectManagerSearch;
+    searchBox.addEventListener('keydown', (e) => e.stopPropagation());
+
+    const listEl = document.createElement('div');
+    listEl.className = 'gaa-pm-list';
+
+    const renderList = () => {
+      listEl.replaceChildren();
+      const items = getFilteredProjects(projectManagerSearch);
+      if (items.length === 0) {
+        const empty = document.createElement('div');
+        empty.style.cssText = 'padding:24px 10px;text-align:center;color:#9aa0a6;';
+        empty.textContent = '暂无项目路径，可在右侧新建或点上方「批量粘贴路径」。';
+        listEl.appendChild(empty);
+        return;
+      }
+      for (const item of items) {
+        const row = document.createElement('div');
+        row.className = `gaa-pm-row ${projectManagerEditingId === item.id ? 'editing' : ''}`;
+        const topLine = document.createElement('div');
+        topLine.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:6px;';
+        const leftHead = document.createElement('div');
+        leftHead.style.cssText = 'display:flex;align-items:center;gap:5px;min-width:0;flex-wrap:wrap;';
+        const nSpan = document.createElement('span');
+        nSpan.style.cssText = 'font-weight:600;color:#e8eaed;';
+        nSpan.textContent = item.name;
+        leftHead.appendChild(nSpan);
+        if (item.tags) {
+          const tTag = document.createElement('span');
+          tTag.className = 'gaa-pp-tag';
+          tTag.textContent = item.tags;
+          leftHead.appendChild(tTag);
+        }
+
+        const ops = document.createElement('div');
+        ops.style.cssText = 'display:flex;align-items:center;gap:4px;flex-shrink:0;';
+
+        const insBtn = document.createElement('button');
+        insBtn.type = 'button';
+        insBtn.className = 'gaa-icon-btn merged-on';
+        insBtn.textContent = '插入';
+        insBtn.addEventListener('click', () => {
+          closeProjectManager();
+          const ed = getEditor();
+          if (ed) {
+            item.useCount = (Number(item.useCount) || 0) + 1;
+            item.lastUsedAt = Date.now();
+            saveCustomProjects();
+            replaceProjectTriggerInEditor(ed, '', `${settings.projectInsertPrefix || ''}${item.path} `);
+          }
+        });
+
+        const editBtn = document.createElement('button');
+        editBtn.type = 'button';
+        editBtn.className = 'gaa-icon-btn';
+        editBtn.textContent = '✎';
+        editBtn.addEventListener('click', () => {
+          projectManagerEditingId = item.id;
+          renderProjectManager();
+        });
+
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'gaa-icon-btn';
+        delBtn.textContent = '×';
+        delBtn.addEventListener('click', () => {
+          const idx = customProjects.findIndex((x) => x.id === item.id);
+          if (idx >= 0) {
+            customProjects.splice(idx, 1);
+            if (projectManagerEditingId === item.id) projectManagerEditingId = null;
+            saveCustomProjects();
+            renderProjectManager();
+          }
+        });
+
+        ops.append(insBtn, editBtn, delBtn);
+        topLine.append(leftHead, ops);
+
+        const pDiv = document.createElement('div');
+        pDiv.className = 'gaa-pj-path';
+        pDiv.textContent = item.path;
+        row.append(topLine, pDiv);
+        listEl.appendChild(row);
+      }
+    };
+
+    searchBox.addEventListener('input', () => {
+      projectManagerSearch = searchBox.value;
+      renderList();
+    });
+    renderList();
+    leftCol.append(searchBox, listEl);
+
+    const rightCol = document.createElement('div');
+    rightCol.className = 'gaa-pm-col';
+    const editingItem = projectManagerEditingId
+      ? customProjects.find((p) => p.id === projectManagerEditingId) || null
+      : null;
+
+    const form = document.createElement('div');
+    form.className = 'gaa-pm-form';
+
+    const formTitle = document.createElement('div');
+    formTitle.style.cssText = 'font-weight:600;color:#81c995;font-size:12px;';
+    formTitle.textContent = editingItem ? `编辑路径：${editingItem.name}` : '新增项目路径';
+
+    const pathInput = document.createElement('input');
+    pathInput.type = 'text';
+    pathInput.className = 'gaa-pm-input';
+    pathInput.placeholder = '完整路径（如 ~/projects/my-app 或 D:\\work\\repo）';
+    pathInput.value = editingItem ? editingItem.path : '';
+    pathInput.addEventListener('keydown', (e) => e.stopPropagation());
+
+    const nameInput = document.createElement('input');
+    nameInput.type = 'text';
+    nameInput.className = 'gaa-pm-input';
+    nameInput.placeholder = '简称（留空则自动取路径末级目录名）';
+    nameInput.value = editingItem ? editingItem.name : '';
+    nameInput.addEventListener('keydown', (e) => e.stopPropagation());
+
+    const tagsInput = document.createElement('input');
+    tagsInput.type = 'text';
+    tagsInput.className = 'gaa-pm-input';
+    tagsInput.placeholder = '标签/别名（可选，如 前端, 论文）';
+    tagsInput.value = editingItem ? editingItem.tags || '' : '';
+    tagsInput.addEventListener('keydown', (e) => e.stopPropagation());
+
+    const prefixLbl = document.createElement('div');
+    prefixLbl.style.cssText = 'font-size:11px;color:#9aa0a6;margin-top:4px;';
+    prefixLbl.textContent = '插入前缀（默认「项目路径:」，清空则只插纯路径）：';
+    const prefixInput = document.createElement('input');
+    prefixInput.type = 'text';
+    prefixInput.className = 'gaa-pm-input';
+    prefixInput.placeholder = '例如：项目路径: 或留空';
+    prefixInput.value = settings.projectInsertPrefix || '';
+    prefixInput.addEventListener('keydown', (e) => e.stopPropagation());
+    prefixInput.addEventListener('input', () => {
+      settings.projectInsertPrefix = prefixInput.value;
+      saveSettings();
+    });
+
+    const formBtns = document.createElement('div');
+    formBtns.style.cssText = 'display:flex;align-items:center;gap:8px;justify-content:flex-end;margin-top:4px;';
+    const statusMsg = document.createElement('span');
+    statusMsg.style.cssText = 'flex:1;font-size:11px;color:#f28b82;';
+
+    const saveBtn = document.createElement('button');
+    saveBtn.type = 'button';
+    saveBtn.className = 'gaa-btn active';
+    saveBtn.style.cssText = 'padding:5px 14px;font-weight:600;';
+    saveBtn.textContent = editingItem ? '保存修改' : '添加路径';
+    saveBtn.addEventListener('click', () => {
+      const pathVal = pathInput.value.trim().replace(/^["']|["']$/g, '');
+      if (!pathVal) {
+        statusMsg.textContent = '请填写项目或目录路径';
+        return;
+      }
+      const nameVal = nameInput.value.trim() || extractProjectNameFromPath(pathVal);
+      if (editingItem) {
+        editingItem.path = pathVal;
+        editingItem.name = nameVal;
+        editingItem.tags = tagsInput.value.trim();
+      } else {
+        customProjects.push({
+          id: `pj_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          name: nameVal,
+          path: pathVal,
+          tags: tagsInput.value.trim(),
+          useCount: 0,
+          lastUsedAt: 0,
+        });
+      }
+      saveCustomProjects();
+      projectManagerEditingId = null;
+      renderProjectManager();
+    });
+
+    if (editingItem) {
+      const cancelBtn = document.createElement('button');
+      cancelBtn.type = 'button';
+      cancelBtn.className = 'gaa-btn';
+      cancelBtn.textContent = '取消';
+      cancelBtn.addEventListener('click', () => {
+        projectManagerEditingId = null;
+        renderProjectManager();
+      });
+      formBtns.append(statusMsg, cancelBtn, saveBtn);
+    } else {
+      formBtns.append(statusMsg, saveBtn);
+    }
+
+    const tip = document.createElement('div');
+    tip.style.cssText = 'font-size:11px;color:#9aa0a6;line-height:1.5;margin-top:4px;';
+    tip.textContent =
+      '💡 用法：在输入框开头或空格后输入 // + 关键词（如 //paper）即可模糊搜索并按 Enter 一键插入；输 https:// 网址时不会误触发。';
+
+    form.append(formTitle, pathInput, nameInput, tagsInput, prefixLbl, prefixInput, formBtns, tip);
+    rightCol.appendChild(form);
+
+    body.append(leftCol, rightCol);
+    card.appendChild(body);
+    projectManagerEl.appendChild(card);
+  }
+
+  function setupProjectPickerListeners() {
+    const checkTrigger = (editor) => {
+      if (!settings.projectPickerEnabled || projectPickerComposing || isScriptSubmitting) {
+        if (projectPickerOpen) closeProjectPicker(false);
+        return;
+      }
+      if (!editor) return;
+      const before = getTextBeforeCaretInEditor(editor);
+      const m = before.match(PROJECT_TRIGGER_RE);
+      if (!m) {
+        if (projectPickerOpen) closeProjectPicker(false);
+        return;
+      }
+      const matchToken = m[1]; // '//query'
+      const query = m[2] || '';
+      openProjectPicker(editor, query, matchToken);
+    };
+
+    document.addEventListener(
+      'compositionstart',
+      (e) => {
+        const editor = getEditor();
+        if (editor && e.target && (e.target === editor || editor.contains(e.target))) {
+          projectPickerComposing = true;
+        }
+      },
+      true
+    );
+    document.addEventListener(
+      'compositionend',
+      (e) => {
+        const editor = getEditor();
+        if (editor && e.target && (e.target === editor || editor.contains(e.target))) {
+          projectPickerComposing = false;
+          window.setTimeout(() => checkTrigger(editor), 0);
+        }
+      },
+      true
+    );
+
+    const onEditorUpdate = (e) => {
+      const editor = getEditor();
+      if (!editor || !e.target) return;
+      if (e.target === editor || editor.contains(e.target)) {
+        checkTrigger(editor);
+      }
+    };
+    document.addEventListener('input', onEditorUpdate, true);
+    document.addEventListener(
+      'keyup',
+      (e) => {
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Enter' || e.key === 'Tab' || e.key === 'Escape') {
+          return;
+        }
+        onEditorUpdate(e);
+      },
+      true
+    );
+
+    document.addEventListener(
+      'keydown',
+      (e) => {
+        if (!projectPickerOpen) return;
+        const items = getFilteredProjects(projectPickerQuery);
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          closeProjectPicker(true);
+          return;
+        }
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          e.stopPropagation();
+          if (items.length > 0) {
+            projectPickerActiveIdx = (projectPickerActiveIdx + 1) % items.length;
+            renderProjectPicker();
+          }
+          return;
+        }
+        if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          e.stopPropagation();
+          if (items.length > 0) {
+            projectPickerActiveIdx = (projectPickerActiveIdx - 1 + items.length) % items.length;
+            renderProjectPicker();
+          }
+          return;
+        }
+        if (e.key === 'Enter' || e.key === 'Tab') {
+          if (items.length > 0) {
+            e.preventDefault();
+            e.stopPropagation();
+            if (typeof e.stopImmediatePropagation === 'function') {
+              e.stopImmediatePropagation();
+            }
+            selectProjectItem(items[projectPickerActiveIdx] || items[0]);
+          }
+        }
+      },
+      true
+    );
+
+    window.addEventListener('storage', (e) => {
+      if (e.key === STORAGE_PROJECTS_KEY) {
+        loadCustomProjects();
+        if (projectPickerOpen) renderProjectPicker();
+        if (projectManagerOpen) renderProjectManager();
+      }
+    });
+  }
+
+  let lastLowFreqScanAt = 0;
+
   function scan() {
     scanScheduled = false;
+    const now = Date.now();
+    const runLowFreq = now - lastLowFreqScanAt >= LOW_FREQ_SCAN_INTERVAL_MS;
+    if (runLowFreq) {
+      lastLowFreqScanAt = now;
+    }
     onRouteChange();
-    applyCompactTheme();
-    ensureTaskModeOnNewChat();
+    if (runLowFreq) {
+      applyCompactTheme();
+      ensureTaskModeOnNewChat();
+      dismissAnnouncements();
+      if (isGenerating()) {
+        const activeCid = extractConversationIdFromPath(location.pathname);
+        if (activeCid) {
+          unmuteFlagConv(activeCid);
+        }
+      }
+    }
     collectConfirmationContainers().forEach(handleCard);
     flushStuckApprovalInput();
-    checkSidebarApprovalFlags();
+    if (runLowFreq) {
+      checkSidebarApprovalFlags();
+    }
     checkQueueDispatch();
     checkAutoContinue();
-    checkAutoCloseHandledTab();
+    if (runLowFreq) {
+      checkAutoCloseHandledTab();
+    }
     renderQueueDock();
     updateBadge();
     updateTabTitle();
@@ -6584,10 +8408,12 @@
   // ==================== 启动入口 ====================
   initQuotaMonitor();
   loadCustomPrompts();
+  loadCustomProjects();
   loadQueueForCurrentChat();
   installRouteWatcher();
   setupQueueInputInterception();
   setupPromptMenuListeners();
+  setupProjectPickerListeners();
   initTabChannel();
   markInjected();
 
@@ -6657,10 +8483,20 @@
     ) {
       closePromptPicker(false);
     }
+    if (
+      projectPickerOpen &&
+      projectPickerEl &&
+      !projectPickerEl.contains(e.target) &&
+      !(popoverEl && popoverEl.contains(e.target)) &&
+      !(getEditor() && (e.target === getEditor() || getEditor().contains(e.target)))
+    ) {
+      closeProjectPicker(false);
+    }
   });
   window.addEventListener('resize', () => {
     positionQueueDock();
     positionPromptPicker();
+    positionProjectPicker();
     applyEdgeDockY(document.getElementById('gemini-aa-edge-dock'));
   });
 
@@ -6683,7 +8519,7 @@
     subtree: true,
     characterData: true,
     attributes: true,
-    attributeFilter: ['disabled', 'aria-disabled', 'inert', 'class', 'style', 'aria-busy'],
+    attributeFilter: ['disabled', 'aria-disabled', 'inert', 'class', 'aria-busy'],
   });
 
   startBackgroundHeartbeat();
