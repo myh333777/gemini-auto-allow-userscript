@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Gemini MCP & Task Auto Always Allow (+ Prompt Queue & Multi-Tab)
 // @namespace    https://github.com/myh333777/gemini-auto-allow-userscript
-// @version      5.0.0
-// @description  全能 Gemini 网页版增强助手：多账号 5小时/周度额度监控（Free/Pro/Ultra 精准识别 + 限额自动熔断推荐切号 + 一键新开对话）；// 快捷项目路径库（纯本地模糊检索与一键插入）；假小旗 24 小时持久静默与空任务过滤；纯推广弹窗自动 Esc 放行；可配置 {{mcp}} 芯片加固；S1+S2（vllm-sr/auto）精准代答；自动放行权限审批；空输入框弹出提示词菜单；新对话默认切「任务」模式；回车消息排队与多标签总览。
+// @version      5.1.0
+// @description  全能 Gemini 网页版增强助手：多账号 5小时/周度额度监控（Free/Pro/Ultra 精准识别 + 限额自动熔断推荐切号 + 一键新开对话）；// 快捷提示词与项目路径面板（多行/行中/IME/粘贴高容错触发）；自定义提示词一键恢复默认；假小旗 24 小时持久静默与空任务过滤；纯推广弹窗自动 Esc 放行；可配置 {{mcp}} 芯片加固；S1+S2（vllm-sr/auto）精准代答；自动放行权限审批；新对话默认切「任务」模式；回车消息排队与多标签总览。
 // @author       myh333777
 // @match        https://gemini.google.com/*
 // @homepageURL  https://github.com/myh333777/gemini-auto-allow-userscript
@@ -12,6 +12,8 @@
 // @run-at       document-idle
 // @grant        GM_openInTab
 // @grant        GM_xmlhttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
 // @connect      *
 // @license      MIT
 // ==/UserScript==
@@ -19,7 +21,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '5.0.0';
+  const SCRIPT_VERSION = '5.1.0';
 
   // 双注入防冲突护栏（避免与扩展或重复脚本同时运行造成双份浮窗与抢发）
   if (
@@ -310,6 +312,7 @@
 
   // 自定义提示词与新对话任务模式状态
   let customPrompts = [];
+  let promptsLoadedOnce = false;
   let promptPickerEl = null;
   let promptPickerOpen = false;
   let promptPickerQuery = '';
@@ -321,6 +324,7 @@
   let promptManagerOpen = false;
   let promptManagerEditingId = null;
   let promptManagerSearch = '';
+  let promptManagerNotice = '';
   let lastSpaceAt = 0;
   let lastSpaceEditor = null;
   let taskModeAppliedForSession = false;
@@ -338,14 +342,16 @@
   let lastQuotaBannerText = '';
   let lastAnnouncementDismissAt = 0;
 
-  // // 快捷项目路径选择器状态（纯浏览器 localStorage 驱动）
+  // // 快捷提示词与项目路径选择器状态（纯浏览器 localStorage / GM 存储驱动）
   let customProjects = [];
+  let projectsLoadedOnce = false;
   let projectPickerEl = null;
   let projectPickerOpen = false;
   let projectPickerQuery = '';
   let projectPickerMatchToken = '';
   let projectPickerActiveIdx = 0;
   let projectPickerEditor = null;
+  let projectPickerSavedRange = null;
   let projectPickerComposing = false;
   let projectManagerEl = null;
   let projectManagerOpen = false;
@@ -473,34 +479,119 @@
     button.click();
   }
 
+  const COMPOSER_ROOT_SELECTOR =
+    'input-area-v2, .input-area-container, fieldset.input-area, rich-textarea, .text-input-field';
+  const EDITOR_SELECTORS = [
+    'rich-textarea .ql-editor',
+    'rich-textarea [contenteditable="true"]',
+    'rich-textarea [contenteditable="plaintext-only"]',
+    '.ProseMirror[contenteditable="true"]',
+    '[contenteditable="true"].ql-editor',
+    '[contenteditable="true"][role="textbox"]',
+    '[contenteditable="plaintext-only"][role="textbox"]',
+    'input-area-v2 textarea',
+    '.input-area-container textarea',
+    'fieldset.input-area textarea',
+    'textarea[aria-label*="prompt" i]',
+    'textarea[aria-label*="Gemini" i]',
+    'textarea[aria-label*="输入" i]',
+    'textarea[aria-label*="提问" i]',
+  ].join(', ');
+
+  function isValidEditorCandidate(el) {
+    if (!el || !el.isConnected) return false;
+    if (el.closest('#gemini-aa-root') || el.closest(DIALOG_SELECTOR)) return false;
+    if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
+      if (el.disabled || el.readOnly) return false;
+      return isElementVisible(el);
+    }
+    const ce = el.getAttribute('contenteditable');
+    if (ce === 'false') return false;
+    return isElementVisible(el);
+  }
+
+  function resolveEditorFromEventTarget(target) {
+    const base =
+      target && target.nodeType === 1
+        ? target
+        : target && target.parentElement
+          ? target.parentElement
+          : null;
+    if (!base || !base.closest) return null;
+    if (base.closest('#gemini-aa-root') || base.closest(DIALOG_SELECTOR)) return null;
+    let matched =
+      base.closest(EDITOR_SELECTORS) ||
+      base.closest('[contenteditable="true"], [contenteditable="plaintext-only"], textarea');
+    if (
+      !matched &&
+      base.matches &&
+      base.matches('rich-textarea, .text-input-field') &&
+      base.querySelector
+    ) {
+      matched = base.querySelector(EDITOR_SELECTORS);
+    }
+    if (matched && isValidEditorCandidate(matched)) {
+      if (matched.closest(COMPOSER_ROOT_SELECTOR)) {
+        cachedEditorEl = matched;
+      }
+      return matched;
+    }
+    return null;
+  }
+
+  function resolveActiveOrSelectedEditor() {
+    const fromActive = resolveEditorFromEventTarget(document.activeElement);
+    if (fromActive) return fromActive;
+    try {
+      const sel = window.getSelection();
+      if (sel && sel.rangeCount > 0) {
+        const fromSel = resolveEditorFromEventTarget(sel.getRangeAt(0).startContainer);
+        if (fromSel) return fromSel;
+      }
+    } catch (_) {}
+    return null;
+  }
+
   function getEditor() {
-    if (cachedEditorEl && cachedEditorEl.isConnected && isElementVisible(cachedEditorEl)) {
+    // 若当前焦点本身就在有效主输入框内，优先信任焦点所在编辑器（防止 SPA 切换/模式重绘后命中旧缓存）
+    const activeResolved = resolveEditorFromEventTarget(document.activeElement);
+    if (activeResolved && activeResolved.closest(COMPOSER_ROOT_SELECTOR)) {
+      cachedEditorEl = activeResolved;
+      return activeResolved;
+    }
+    if (
+      cachedEditorEl &&
+      isValidEditorCandidate(cachedEditorEl) &&
+      cachedEditorEl.closest(COMPOSER_ROOT_SELECTOR)
+    ) {
       return cachedEditorEl;
     }
-    const editorSelectors =
-      'rich-textarea .ql-editor, [contenteditable="true"][role="textbox"], textarea[aria-label*="prompt" i]';
     // 优先锁定底部主聊天输入区，避免任务模式弹窗或内嵌追问卡片抢占焦点
     const composerRoots = document.querySelectorAll(
-      'input-area-v2, .input-area-container, fieldset.input-area'
+      'input-area-v2, .input-area-container, fieldset.input-area, rich-textarea'
     );
     for (const root of composerRoots) {
       if (root.closest('#gemini-aa-root') || root.closest(DIALOG_SELECTOR)) {
         continue;
       }
-      const found = root.querySelector(editorSelectors);
-      if (found && isElementVisible(found)) {
+      const found = root.querySelector(EDITOR_SELECTORS);
+      if (found && isValidEditorCandidate(found)) {
         cachedEditorEl = found;
         return found;
       }
     }
-    const all = document.querySelectorAll(editorSelectors);
+    if (activeResolved) {
+      cachedEditorEl = activeResolved;
+      return activeResolved;
+    }
+    const all = document.querySelectorAll(EDITOR_SELECTORS);
     for (const el of all) {
-      if (!el.closest('#gemini-aa-root') && !el.closest(DIALOG_SELECTOR) && isElementVisible(el)) {
+      if (isValidEditorCandidate(el)) {
         cachedEditorEl = el;
         return el;
       }
     }
-    cachedEditorEl = document.querySelector(editorSelectors);
+    cachedEditorEl = document.querySelector(EDITOR_SELECTORS);
     return cachedEditorEl;
   }
 
@@ -2473,6 +2564,8 @@
     hasCompletedReply = false;
     lastRawGeneratingAt = 0;
     consecutiveMacReconnects = 0;
+    cachedEditorEl = null;
+    projectPickerComposing = false;
     lastQuotaExhausted = false;
     lastQuotaBannerText = '';
     if (isNewChatPath(nextPath)) {
@@ -3182,7 +3275,7 @@
         right: 0;
         top: 50%;
         transform: translateY(-50%);
-        z-index: 99999;
+        z-index: 2147483599;
         display: flex;
         flex-direction: column;
         gap: 4px;
@@ -3265,7 +3358,7 @@
         right: 48px;
         top: 50%;
         transform: translateY(-50%);
-        z-index: 99999;
+        z-index: 2147483599;
         width: 316px;
         max-height: 82vh;
         overflow-y: auto;
@@ -3457,7 +3550,7 @@
         position: fixed;
         right: 18px;
         bottom: 162px;
-        z-index: 100002;
+        z-index: 2147483602;
         max-width: 340px;
         padding: 10px 12px;
         border-radius: 12px;
@@ -3477,7 +3570,7 @@
         right: 48px;
         top: 50%;
         transform: translateY(-50%);
-        z-index: 99999;
+        z-index: 2147483599;
         width: 278px;
         max-height: 82vh;
         overflow-y: auto;
@@ -3587,7 +3680,7 @@
       /* 输入框正上方的排队浮层 */
       #gemini-aa-queue-dock {
         position: fixed;
-        z-index: 99990;
+        z-index: 2147483590;
         left: 50%;
         transform: translateX(-50%);
         bottom: 122px;
@@ -3665,7 +3758,7 @@
       /* 快捷提示词菜单 */
       #gemini-aa-prompt-picker {
         position: fixed;
-        z-index: 100000;
+        z-index: 2147483600;
         left: 50%;
         transform: translateX(-50%);
         bottom: 130px;
@@ -3832,7 +3925,7 @@
       /* // 快捷项目路径选择器 */
       #gemini-aa-project-picker {
         position: fixed;
-        z-index: 100001;
+        z-index: 2147483601;
         left: 50%;
         transform: translateX(-50%);
         bottom: 130px;
@@ -3860,7 +3953,7 @@
       #gemini-aa-project-modal {
         position: fixed;
         inset: 0;
-        z-index: 100006;
+        z-index: 2147483606;
         background: rgba(0, 0, 0, 0.58);
         backdrop-filter: blur(4px);
         display: none;
@@ -3874,7 +3967,7 @@
       #gemini-aa-prompt-modal {
         position: fixed;
         inset: 0;
-        z-index: 100005;
+        z-index: 2147483605;
         background: rgba(0, 0, 0, 0.58);
         backdrop-filter: blur(4px);
         display: none;
@@ -4906,6 +4999,14 @@
       if (badgeBtn) badgeBtn.classList.remove('active');
       openProjectManager();
     });
+    const resetPromptsQuickBtn = document.createElement('button');
+    resetPromptsQuickBtn.type = 'button';
+    resetPromptsQuickBtn.className = 'gaa-icon-btn';
+    resetPromptsQuickBtn.textContent = '恢复默认词库';
+    resetPromptsQuickBtn.title = '恢复内置默认提示词列表（需二次确认）';
+    resetPromptsQuickBtn.addEventListener('click', () => {
+      confirmAndResetDefaultPrompts();
+    });
     const clearMutedBtn = document.createElement('button');
     clearMutedBtn.type = 'button';
     clearMutedBtn.className = `gaa-icon-btn ${mutedCount > 0 ? 'merged-on' : ''}`;
@@ -4916,7 +5017,7 @@
       clearAllMutedFlags();
       renderPopover();
     });
-    mutedOps.append(projMgrLink, clearMutedBtn);
+    mutedOps.append(projMgrLink, resetPromptsQuickBtn, clearMutedBtn);
     mutedRow.append(mutedLbl, mutedOps);
     advDetails.appendChild(mutedRow);
 
@@ -5471,11 +5572,58 @@
     return resolveMcpPlaceholders(String(item.content || '')).replace(/\s+/g, ' ').trim();
   }
 
-  function loadCustomPrompts() {
+  function cloneDefaultCustomPrompts() {
+    return DEFAULT_CUSTOM_PROMPTS.map((p, idx) => ({
+      ...p,
+      useCount: 0,
+      updatedAt: idx + 1,
+    }));
+  }
+
+  function readStoredJsonRaw(key) {
     try {
-      const raw = localStorage.getItem(STORAGE_PROMPTS_KEY);
+      const lsRaw = localStorage.getItem(key);
+      if (lsRaw !== null && lsRaw !== undefined && String(lsRaw).trim() !== '') {
+        return lsRaw;
+      }
+    } catch (_) {
+      // 忽略 localStorage 读取异常
+    }
+    try {
+      if (typeof GM_getValue === 'function') {
+        const gmVal = GM_getValue(key, null);
+        if (gmVal !== null && gmVal !== undefined) {
+          return typeof gmVal === 'string' ? gmVal : JSON.stringify(gmVal);
+        }
+      }
+    } catch (_) {
+      // 忽略 GM_getValue 读取异常
+    }
+    return null;
+  }
+
+  function writeStoredJsonRaw(key, valueObj) {
+    const serialized = JSON.stringify(valueObj);
+    try {
+      localStorage.setItem(key, serialized);
+    } catch (_) {
+      // 忽略 localStorage 写入异常
+    }
+    try {
+      if (typeof GM_setValue === 'function') {
+        GM_setValue(key, serialized);
+      }
+    } catch (_) {
+      // 忽略 GM_setValue 写入异常
+    }
+  }
+
+  function loadCustomPrompts() {
+    promptsLoadedOnce = true;
+    try {
+      const raw = readStoredJsonRaw(STORAGE_PROMPTS_KEY);
       if (raw) {
-        const parsed = JSON.parse(raw);
+        const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
         if (Array.isArray(parsed)) {
           customPrompts = parsed
             .filter((p) => p && typeof p.content === 'string')
@@ -5505,28 +5653,75 @@
                 if (cur.content === '@Mac ') cur.content = def.content;
                 upgraded = true;
               }
-            } else if (def.id === 'p_default_plan_exec' && !customPrompts.some((x) => x.id === 'p_default_plan_exec')) {
+            } else if (
+              customPrompts.length > 0 &&
+              def.id === 'p_default_plan_exec' &&
+              !customPrompts.some((x) => x.id === 'p_default_plan_exec')
+            ) {
               customPrompts.splice(1, 0, { ...def });
               upgraded = true;
             }
           }
-          if (upgraded) saveCustomPrompts();
+          if (upgraded) {
+            saveCustomPrompts();
+          } else {
+            // 确保 localStorage 与 GM_setValue 双端对齐
+            writeStoredJsonRaw(STORAGE_PROMPTS_KEY, customPrompts);
+          }
           return;
         }
       }
     } catch (_) {
-      // 忽略存储异常
+      // 忽略存储异常并回退内置默认
     }
-    customPrompts = DEFAULT_CUSTOM_PROMPTS.map((p) => ({ ...p }));
+    customPrompts = cloneDefaultCustomPrompts();
     saveCustomPrompts();
   }
 
   function saveCustomPrompts() {
-    try {
-      localStorage.setItem(STORAGE_PROMPTS_KEY, JSON.stringify(customPrompts));
-    } catch (_) {
-      // 忽略存储异常
+    writeStoredJsonRaw(STORAGE_PROMPTS_KEY, customPrompts);
+  }
+
+  function ensurePromptsLoaded() {
+    if (!promptsLoadedOnce || !Array.isArray(customPrompts)) {
+      loadCustomPrompts();
     }
+  }
+
+  function resetCustomPromptsToDefault() {
+    customPrompts = cloneDefaultCustomPrompts();
+    promptsLoadedOnce = true;
+    promptManagerEditingId = null;
+    promptManagerSearch = '';
+    promptPickerQuery = '';
+    promptPickerCategory = '全部';
+    promptPickerActiveIdx = 0;
+    promptManagerNotice = `✅ 已恢复内置默认提示词（共 ${customPrompts.length} 条）`;
+    saveCustomPrompts();
+    if (promptManagerOpen) {
+      renderPromptManager();
+    }
+    if (promptPickerOpen) {
+      renderPromptPicker(false);
+    }
+    if (projectPickerOpen) {
+      renderProjectPicker();
+    }
+    if (popoverOpen) {
+      renderPopover();
+    }
+    return customPrompts;
+  }
+
+  function confirmAndResetDefaultPrompts() {
+    const ok = window.confirm(
+      `确定要恢复内置默认提示词（共 ${DEFAULT_CUSTOM_PROMPTS.length} 条）吗？\n\n此操作会将当前提示词列表重置为默认初始状态（如需保留自定义条目，请先点击「导出 JSON」备份）。`
+    );
+    if (!ok) {
+      return false;
+    }
+    resetCustomPromptsToDefault();
+    return true;
   }
 
   function getSortedPrompts() {
@@ -5742,6 +5937,8 @@
     if (!promptPickerEl) {
       promptPickerEl = document.createElement('div');
       promptPickerEl.id = 'gemini-aa-prompt-picker';
+    }
+    if (!promptPickerEl.isConnected || promptPickerEl.parentElement !== uiRoot) {
       uiRoot.appendChild(promptPickerEl);
     }
     if (!promptManagerEl) {
@@ -5752,35 +5949,90 @@
           closePromptManager();
         }
       });
+    }
+    if (!promptManagerEl.isConnected || promptManagerEl.parentElement !== uiRoot) {
       uiRoot.appendChild(promptManagerEl);
     }
+  }
+
+  function positionFloatingPickerAboveEditor(pickerEl, editorHint, maxW = 540, idealMaxH = 330) {
+    if (!pickerEl) return;
+    const vw = Math.max(360, window.innerWidth || document.documentElement?.clientWidth || 1024);
+    const vh = Math.max(320, window.innerHeight || document.documentElement?.clientHeight || 768);
+    const ed = (editorHint && editorHint.isConnected ? editorHint : null) || getEditor();
+    let anchor =
+      (ed && ed.closest && ed.closest('input-area-v2, .input-area-container, rich-textarea, fieldset.input-area')) ||
+      ed;
+    if (!anchor || !anchor.isConnected) {
+      anchor = document.querySelector('input-area-v2, .input-area-container, rich-textarea');
+    }
+    if (anchor && anchor.getBoundingClientRect) {
+      const rect = anchor.getBoundingClientRect();
+      if (rect.width > 80 && rect.bottom > 0 && rect.top < vh) {
+        const boxW = Math.min(maxW, Math.max(300, Math.min(vw - 24, Math.round(rect.width))));
+        const halfW = boxW / 2;
+        const rawCenterX = rect.left + rect.width / 2;
+        const clampedCenterX = Math.round(
+          Math.max(12 + halfW, Math.min(vw - 12 - halfW, rawCenterX))
+        );
+        const spaceAbove = rect.top - 12;
+        pickerEl.style.width = `${boxW}px`;
+        pickerEl.style.left = `${clampedCenterX}px`;
+        pickerEl.style.right = 'auto';
+        pickerEl.style.transform = 'translateX(-50%)';
+        if (spaceAbove >= 160) {
+          const bottomPx = Math.max(64, Math.min(vh - 160, Math.round(vh - rect.top + 10)));
+          const availH = Math.max(148, vh - bottomPx - 14);
+          pickerEl.style.top = 'auto';
+          pickerEl.style.bottom = `${bottomPx}px`;
+          pickerEl.style.maxHeight = `${Math.min(idealMaxH, availH)}px`;
+        } else {
+          // 多行超长输入撑满屏幕高度时，尝试锚定在光标上方，否则安全吸附在视口中部偏下，绝不溢出视口顶部
+          let placedNearCaret = false;
+          try {
+            const sel = window.getSelection();
+            if (sel && sel.rangeCount > 0) {
+              const cr = sel.getRangeAt(0).getBoundingClientRect();
+              if (cr && (cr.height > 0 || cr.top > 0) && cr.top >= 180 && cr.top < vh) {
+                const bottomPx = Math.max(64, Math.min(vh - 168, Math.round(vh - cr.top + 10)));
+                const availH = Math.max(150, vh - bottomPx - 14);
+                pickerEl.style.top = 'auto';
+                pickerEl.style.bottom = `${bottomPx}px`;
+                pickerEl.style.maxHeight = `${Math.min(idealMaxH, availH)}px`;
+                placedNearCaret = true;
+              }
+            }
+          } catch (_) {
+            // 忽略光标测量异常
+          }
+          if (!placedNearCaret) {
+            const safeMaxH = Math.min(240, Math.max(150, Math.floor(vh * 0.42)));
+            const safeBottom = Math.max(24, Math.min(120, vh - safeMaxH - 20));
+            pickerEl.style.top = 'auto';
+            pickerEl.style.bottom = `${safeBottom}px`;
+            pickerEl.style.maxHeight = `${safeMaxH}px`;
+          }
+        }
+        return;
+      }
+    }
+    pickerEl.style.top = 'auto';
+    pickerEl.style.right = 'auto';
+    pickerEl.style.bottom = '130px';
+    pickerEl.style.left = '50%';
+    pickerEl.style.transform = 'translateX(-50%)';
+    pickerEl.style.maxHeight = `${Math.min(idealMaxH, Math.max(180, Math.floor(vh * 0.45)))}px`;
   }
 
   function positionPromptPicker() {
     if (!promptPickerEl || !promptPickerOpen) {
       return;
     }
-    const anchor =
-      document.querySelector('input-area-v2, .input-area-container, rich-textarea') ||
-      getEditor();
-    if (anchor) {
-      const rect = anchor.getBoundingClientRect();
-      if (rect.width > 120 && rect.top > 80 && rect.top < window.innerHeight) {
-        const bottomPx = Math.max(96, Math.round(window.innerHeight - rect.top + 14));
-        const centerX = Math.round(rect.left + rect.width / 2);
-        promptPickerEl.style.bottom = `${bottomPx}px`;
-        promptPickerEl.style.left = `${centerX}px`;
-        promptPickerEl.style.transform = 'translateX(-50%)';
-        promptPickerEl.style.width = `${Math.min(520, Math.max(320, Math.round(rect.width)))}px`;
-        return;
-      }
-    }
-    promptPickerEl.style.bottom = '130px';
-    promptPickerEl.style.left = '50%';
-    promptPickerEl.style.transform = 'translateX(-50%)';
+    positionFloatingPickerAboveEditor(promptPickerEl, promptPickerSavedEditor, 520, 320);
   }
 
   function openPromptPicker(editor, removeLeadingSpace, focusSearch = true) {
+    ensurePromptsLoaded();
     ensurePromptUI();
     if (!promptPickerEl) {
       return;
@@ -6099,12 +6351,14 @@
   }
 
   function openPromptManager(editId) {
+    ensurePromptsLoaded();
     ensurePromptUI();
     if (!promptManagerEl) {
       return;
     }
     promptManagerOpen = true;
     promptManagerEditingId = editId || null;
+    promptManagerNotice = '';
     promptManagerEl.classList.add('open');
     renderPromptManager();
   }
@@ -6243,15 +6497,44 @@
     importBtn.textContent = '📥 导入 JSON';
     importBtn.addEventListener('click', () => importInput.click());
 
+    const resetBtn = document.createElement('button');
+    resetBtn.type = 'button';
+    resetBtn.className = 'gaa-btn warn danger';
+    resetBtn.dataset.action = 'reset-default-prompts';
+    resetBtn.textContent = '↺ 恢复默认';
+    resetBtn.title = '恢复内置默认提示词列表（点击后会弹出二次确认）';
+    resetBtn.addEventListener('click', () => {
+      confirmAndResetDefaultPrompts();
+    });
+
     const closeBtn = document.createElement('button');
     closeBtn.type = 'button';
     closeBtn.className = 'gaa-btn';
     closeBtn.textContent = '关闭';
     closeBtn.addEventListener('click', closePromptManager);
 
-    hOps.append(newBtn, exportBtn, importBtn, importInput, closeBtn);
+    hOps.append(newBtn, exportBtn, importBtn, resetBtn, importInput, closeBtn);
     header.append(hTitle, hOps);
     card.appendChild(header);
+
+    if (promptManagerNotice) {
+      const noticeBar = document.createElement('div');
+      noticeBar.className = 'gaa-pm-notice';
+      noticeBar.style.cssText =
+        'margin:8px 14px 0;padding:6px 10px;border-radius:8px;background:rgba(129,201,149,0.14);border:1px solid rgba(129,201,149,0.4);color:#81c995;font-size:11.5px;display:flex;align-items:center;justify-content:space-between;';
+      const noticeTxt = document.createElement('span');
+      noticeTxt.textContent = promptManagerNotice;
+      const dismissNoticeBtn = document.createElement('button');
+      dismissNoticeBtn.type = 'button';
+      dismissNoticeBtn.className = 'gaa-icon-btn';
+      dismissNoticeBtn.textContent = '×';
+      dismissNoticeBtn.addEventListener('click', () => {
+        promptManagerNotice = '';
+        noticeBar.remove();
+      });
+      noticeBar.append(noticeTxt, dismissNoticeBtn);
+      card.appendChild(noticeBar);
+    }
 
     // 主体双栏：左列表 + 右编辑表单
     const body = document.createElement('div');
@@ -6536,15 +6819,11 @@
     document.addEventListener(
       'click',
       (e) => {
-        if (!settings.promptMenuEnabled || promptManagerOpen) {
+        if (!settings.promptMenuEnabled || promptManagerOpen || projectPickerOpen) {
           return;
         }
-        const editor = getEditor();
+        const editor = resolveEditorFromEventTarget(e.target);
         if (!editor) {
-          return;
-        }
-        const target = e.target;
-        if (!target || (target !== editor && !editor.contains(target))) {
           return;
         }
         if (getEditorRawText(editor).length === 0) {
@@ -6563,7 +6842,7 @@
       if (!promptPickerOpen) {
         return;
       }
-      const editor = getEditor();
+      const editor = resolveEditorFromEventTarget(e.target) || getEditor();
       if (!editor) {
         return;
       }
@@ -7444,7 +7723,11 @@
     });
   }
 
-  // ==================== 模块 10：// 快捷项目 / 路径选择器（纯浏览器本地存储） ====================
+  // ==================== 模块 10：// 快捷提示词与项目路径选择器（高容错触发 + 双端本地存储） ====================
+  let projectPickerComposingAt = 0;
+  let projectPickerDismissedSig = '';
+  let editorMutationCheckTimer = null;
+
   function extractProjectNameFromPath(rawPath) {
     const cleaned = String(rawPath || '')
       .trim()
@@ -7455,10 +7738,11 @@
   }
 
   function loadCustomProjects() {
+    projectsLoadedOnce = true;
     try {
-      const raw = localStorage.getItem(STORAGE_PROJECTS_KEY);
+      const raw = readStoredJsonRaw(STORAGE_PROJECTS_KEY);
       if (raw) {
-        const parsed = JSON.parse(raw);
+        const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
         if (Array.isArray(parsed)) {
           customProjects = parsed
             .filter((p) => p && typeof p.path === 'string' && p.path.trim())
@@ -7473,6 +7757,7 @@
                 lastUsedAt: Number(p.lastUsedAt) || 0,
               };
             });
+          writeStoredJsonRaw(STORAGE_PROJECTS_KEY, customProjects);
           return;
         }
       }
@@ -7481,9 +7766,13 @@
   }
 
   function saveCustomProjects() {
-    try {
-      localStorage.setItem(STORAGE_PROJECTS_KEY, JSON.stringify(customProjects));
-    } catch (_) {}
+    writeStoredJsonRaw(STORAGE_PROJECTS_KEY, customProjects);
+  }
+
+  function ensureProjectsLoaded() {
+    if (!projectsLoadedOnce || !Array.isArray(customProjects)) {
+      loadCustomProjects();
+    }
   }
 
   function scoreProjectMatch(item, query) {
@@ -7507,6 +7796,7 @@
   }
 
   function getFilteredProjects(query) {
+    ensureProjectsLoaded();
     const q = String(query || '').trim();
     const scored = [];
     for (const item of customProjects) {
@@ -7525,37 +7815,358 @@
     return scored.map((s) => s.item);
   }
 
+  function scorePromptSlashMatch(item, query) {
+    if (!query) return 1;
+    const q = query.toLowerCase();
+    const shortcut = String(item.shortcut || '').toLowerCase();
+    const title = resolveMcpPlaceholders(item.title || '').toLowerCase();
+    const cat = String(item.category || '').toLowerCase();
+    const summary = String(item.summary || '').toLowerCase();
+    const content = resolveMcpPlaceholders(item.content || '').toLowerCase();
+    if (shortcut && shortcut === q) return 95;
+    if (shortcut && shortcut.startsWith(q)) return 82;
+    if (title === q) return 90;
+    if (title.startsWith(q)) return 75;
+    if (title.includes(q)) return 58;
+    if (shortcut && shortcut.includes(q)) return 52;
+    if (cat.includes(q) || summary.includes(q)) return 42;
+    if (content.includes(q)) return 32;
+    let qi = 0;
+    const hay = `${shortcut} ${title}`;
+    for (let i = 0; i < hay.length && qi < q.length; i += 1) {
+      if (hay[i] === q[qi]) qi += 1;
+    }
+    return qi === q.length ? 18 : 0;
+  }
+
+  function getCombinedSlashEntries(query) {
+    ensureProjectsLoaded();
+    ensurePromptsLoaded();
+    const q = String(query || '').trim();
+    const projEntries = [];
+    for (const item of customProjects) {
+      const sc = scoreProjectMatch(item, q);
+      if (sc > 0) {
+        projEntries.push({ kind: 'project', item, sc });
+      }
+    }
+    projEntries.sort((a, b) => {
+      if (q && b.sc !== a.sc) return b.sc - a.sc;
+      if ((b.item.useCount || 0) !== (a.item.useCount || 0)) {
+        return (b.item.useCount || 0) - (a.item.useCount || 0);
+      }
+      return (b.item.lastUsedAt || 0) - (a.item.lastUsedAt || 0);
+    });
+
+    const promptEntries = [];
+    for (const item of getSortedPrompts()) {
+      const sc = scorePromptSlashMatch(item, q);
+      if (sc > 0) {
+        promptEntries.push({ kind: 'prompt', item, sc });
+      }
+    }
+    if (q) {
+      promptEntries.sort((a, b) => {
+        if (b.sc !== a.sc) return b.sc - a.sc;
+        if (Boolean(a.item.pinned) !== Boolean(b.item.pinned)) return a.item.pinned ? -1 : 1;
+        return (b.item.useCount || 0) - (a.item.useCount || 0);
+      });
+      // 有查询词时按相关度混合排序（同分项目路径优先），方便 //plan 直达提示词、//repo 直达路径
+      const all = [...projEntries, ...promptEntries];
+      all.sort((a, b) => {
+        if (b.sc !== a.sc) return b.sc - a.sc;
+        if (a.kind !== b.kind) return a.kind === 'project' ? -1 : 1;
+        return 0;
+      });
+      return all;
+    }
+    return [...projEntries, ...promptEntries];
+  }
+
+  const RICH_BLOCK_TAGS = new Set([
+    'P',
+    'DIV',
+    'LI',
+    'UL',
+    'OL',
+    'BLOCKQUOTE',
+    'PRE',
+    'H1',
+    'H2',
+    'H3',
+    'H4',
+    'H5',
+    'H6',
+    'TR',
+    'SECTION',
+    'ARTICLE',
+  ]);
+
+  function isInlineMentionChipEl(el) {
+    if (!el || el.nodeType !== 1) return false;
+    return (
+      el.getAttribute('data-at-mention-chip') === 'true' ||
+      el.classList?.contains('ql-mention') ||
+      el.getAttribute('contenteditable') === 'false'
+    );
+  }
+
+  function extractRichTextBeforePoint(editor, endContainer, endOffset) {
+    const chunks = [];
+    let stopped = false;
+
+    const ensureTrailingNewline = () => {
+      if (chunks.length === 0) return;
+      const last = chunks[chunks.length - 1];
+      if (last && !last.endsWith('\n')) {
+        chunks.push('\n');
+      }
+    };
+
+    const walk = (node) => {
+      if (stopped || !node) return;
+      if (node === endContainer && node.nodeType === Node.TEXT_NODE) {
+        const raw = (node.textContent || '').slice(0, Math.max(0, endOffset));
+        chunks.push(raw.replace(/[\u200B\uFEFF]/g, ''));
+        stopped = true;
+        return;
+      }
+      if (node.nodeType === Node.TEXT_NODE) {
+        chunks.push((node.textContent || '').replace(/[\u200B\uFEFF]/g, ''));
+        return;
+      }
+      if (node.nodeType !== Node.ELEMENT_NODE) {
+        if (node === endContainer) stopped = true;
+        return;
+      }
+
+      const tag = node.tagName;
+      if (tag === 'BR') {
+        if (node === endContainer) {
+          stopped = true;
+          return;
+        }
+        chunks.push('\n');
+        return;
+      }
+
+      const isBlock = node !== editor && RICH_BLOCK_TAGS.has(tag);
+      if (isBlock && chunks.length > 0) {
+        ensureTrailingNewline();
+      }
+
+      if (isInlineMentionChipEl(node) && node !== endContainer && !node.contains(endContainer)) {
+        const chipTxt = (node.textContent || '').replace(/[\u200B\uFEFF]/g, '').trim();
+        if (chipTxt) {
+          chunks.push(`${chipTxt} `);
+        }
+        return;
+      }
+
+      const children = node.childNodes;
+      const limit = node === endContainer ? Math.min(children.length, Math.max(0, endOffset)) : children.length;
+      for (let i = 0; i < limit; i += 1) {
+        walk(children[i]);
+        if (stopped) break;
+      }
+      if (node === endContainer) {
+        stopped = true;
+        return;
+      }
+      if (isBlock && !stopped) {
+        ensureTrailingNewline();
+      }
+    };
+
+    walk(editor);
+    return chunks.join('').replace(/\r\n/g, '\n');
+  }
+
   function getTextBeforeCaretInEditor(editor) {
     if (!editor) return '';
     try {
       if (editor.tagName === 'TEXTAREA' || editor.tagName === 'INPUT') {
-        const pos = typeof editor.selectionStart === 'number' ? editor.selectionStart : editor.value.length;
-        return editor.value.slice(0, pos);
+        const val = String(editor.value || '').replace(/\r\n/g, '\n');
+        const pos = typeof editor.selectionStart === 'number' ? editor.selectionStart : val.length;
+        return val.slice(0, pos);
       }
       const sel = window.getSelection();
-      if (!sel || sel.rangeCount === 0) return '';
-      const range = sel.getRangeAt(0);
-      if (!editor.contains(range.startContainer)) return '';
-      const pre = range.cloneRange();
-      pre.selectNodeContents(editor);
-      pre.setEnd(range.startContainer, range.startOffset);
-      return pre.toString().replace(/\u200B/g, '');
+      if (sel && sel.rangeCount > 0) {
+        const range = sel.getRangeAt(0);
+        if (range.startContainer === editor || editor.contains(range.startContainer)) {
+          return extractRichTextBeforePoint(editor, range.startContainer, range.startOffset);
+        }
+      }
+      // Selection 尚未同步或刚粘贴/聚焦时的兜底：若焦点就在该编辑器内，按全文末尾处理
+      if (
+        document.activeElement === editor ||
+        (document.activeElement && editor.contains(document.activeElement))
+      ) {
+        return extractRichTextBeforePoint(editor, editor, editor.childNodes.length).replace(/\n+$/, '');
+      }
+      return '';
     } catch (_) {
       return '';
     }
   }
 
-  function replaceProjectTriggerInEditor(editor, triggerToken, insertText) {
+  function matchSlashTriggerBeforeCaret(beforeText) {
+    if (!beforeText) return null;
+    const normalized = String(beforeText).replace(/[\u200B\uFEFF]/g, '');
+    const m = normalized.match(/(\/\/([^\s/]*))$/);
+    if (!m) return null;
+    const matchToken = m[1];
+    const query = m[2] || '';
+    const prefix = normalized.slice(0, normalized.length - matchToken.length);
+    const tokenBefore = (prefix.match(/[^\s\u00A0\u3000]+$/) || [''])[0];
+    // 排除三斜杠 ///、路径或网址内部的双斜杠（如 /foo/bar//）
+    if (tokenBefore.includes('/')) {
+      return null;
+    }
+    // 排除 URI 协议头（如 http:, https:, file:, ws:, chrome-extension: 等）
+    if (/[A-Za-z][A-Za-z0-9+.-]*:$/.test(tokenBefore)) {
+      return null;
+    }
+    return { matchToken, query };
+  }
+
+  function resolveCaretTextPosition(editor, baseRange) {
+    if (!baseRange) return null;
+    const { startContainer, startOffset } = baseRange;
+    if (!startContainer || (startContainer !== editor && !editor.contains(startContainer))) {
+      return null;
+    }
+    if (startContainer.nodeType === Node.TEXT_NODE) {
+      return { node: startContainer, offset: startOffset };
+    }
+    if (startContainer.nodeType === Node.ELEMENT_NODE) {
+      // 从 startOffset - 1 向前找最近的文本节点末尾
+      let cur =
+        startOffset > 0 && startContainer.childNodes[startOffset - 1]
+          ? startContainer.childNodes[startOffset - 1]
+          : null;
+      while (cur) {
+        if (cur.nodeType === Node.TEXT_NODE) {
+          return { node: cur, offset: (cur.textContent || '').length };
+        }
+        if (cur.nodeType === Node.ELEMENT_NODE && cur.tagName === 'BR') {
+          return null;
+        }
+        if (cur.lastChild) {
+          cur = cur.lastChild;
+        } else if (cur.previousSibling) {
+          cur = cur.previousSibling;
+        } else {
+          break;
+        }
+      }
+    }
+    return null;
+  }
+
+  function previousTextNodeInSameBlock(editor, textNode) {
+    let cur = textNode;
+    while (cur && cur !== editor) {
+      if (cur.previousSibling) {
+        cur = cur.previousSibling;
+        if (cur.nodeType === Node.ELEMENT_NODE) {
+          if (cur.tagName === 'BR' || RICH_BLOCK_TAGS.has(cur.tagName) || isInlineMentionChipEl(cur)) {
+            return null;
+          }
+          while (cur && cur.lastChild) {
+            cur = cur.lastChild;
+            if (cur.nodeType === Node.ELEMENT_NODE && (cur.tagName === 'BR' || RICH_BLOCK_TAGS.has(cur.tagName))) {
+              return null;
+            }
+          }
+        }
+        if (cur && cur.nodeType === Node.TEXT_NODE) {
+          return cur;
+        }
+      } else {
+        cur = cur.parentNode;
+        if (!cur || cur === editor || (cur.nodeType === Node.ELEMENT_NODE && RICH_BLOCK_TAGS.has(cur.tagName))) {
+          return null;
+        }
+      }
+    }
+    return null;
+  }
+
+  function buildBackwardTriggerRange(editor, baseRange, triggerToken) {
+    const tok = String(triggerToken || '');
+    if (!tok || !baseRange) return null;
+    const endPos = resolveCaretTextPosition(editor, baseRange);
+    if (!endPos) return null;
+
+    let remaining = tok.length;
+    let matchedRev = '';
+    let node = endPos.node;
+    let idx = endPos.offset;
+    let startNode = node;
+    let startOffset = idx;
+
+    while (node && remaining > 0) {
+      const txt = node.textContent || '';
+      while (idx > 0 && remaining > 0) {
+        idx -= 1;
+        const ch = txt[idx];
+        if (ch === '\u200B' || ch === '\uFEFF') {
+          startNode = node;
+          startOffset = idx;
+          continue;
+        }
+        matchedRev = ch + matchedRev;
+        remaining -= 1;
+        startNode = node;
+        startOffset = idx;
+      }
+      if (remaining > 0) {
+        node = previousTextNodeInSameBlock(editor, node);
+        if (node) {
+          idx = (node.textContent || '').length;
+        }
+      }
+    }
+
+    if (remaining !== 0 || matchedRev !== tok) {
+      return null;
+    }
+    const r = document.createRange();
+    r.setStart(startNode, startOffset);
+    r.setEnd(baseRange.startContainer, baseRange.startOffset);
+    return r;
+  }
+
+  function replaceProjectTriggerInEditor(editor, triggerToken, insertText, caretOffsetInInsert = null) {
     if (!editor) return false;
-    const tokLen = String(triggerToken || '').length;
+    const tok = String(triggerToken || '');
+    const tokLen = tok.length;
+    const finalText = String(insertText || '');
+    const desiredCaretOffset =
+      typeof caretOffsetInInsert === 'number' && caretOffsetInInsert >= 0
+        ? Math.min(finalText.length, caretOffsetInInsert)
+        : finalText.length;
+
     try {
       editor.focus();
       if (editor.tagName === 'TEXTAREA' || editor.tagName === 'INPUT') {
         const pos = typeof editor.selectionStart === 'number' ? editor.selectionStart : editor.value.length;
         const val = editor.value;
-        const start = tokLen > 0 && val.slice(Math.max(0, pos - tokLen), pos) === triggerToken ? pos - tokLen : pos;
-        editor.value = val.slice(0, start) + insertText + val.slice(pos);
-        const caret = start + insertText.length;
+        let start = pos;
+        if (tokLen > 0) {
+          if (val.slice(Math.max(0, pos - tokLen), pos) === tok) {
+            start = pos - tokLen;
+          } else {
+            const lastIdx = val.lastIndexOf(tok, pos);
+            if (lastIdx >= 0 && pos - lastIdx <= tokLen + 2) {
+              start = lastIdx;
+            }
+          }
+        }
+        const end = tokLen > 0 && start < pos ? start + tokLen : pos;
+        editor.value = val.slice(0, start) + finalText + val.slice(end);
+        const caret = start + desiredCaretOffset;
         editor.setSelectionRange(caret, caret);
         editor.dispatchEvent(new Event('input', { bubbles: true }));
         editor.dispatchEvent(new Event('change', { bubbles: true }));
@@ -7563,58 +8174,120 @@
       }
 
       const sel = window.getSelection();
+      let activeRange = null;
       if (sel && sel.rangeCount > 0) {
-        const range = sel.getRangeAt(0);
-        if (editor.contains(range.startContainer)) {
-          if (tokLen > 0 && range.startContainer.nodeType === Node.TEXT_NODE) {
-            const container = range.startContainer;
-            const offset = range.startOffset;
-            const before = (container.textContent || '').slice(0, offset);
-            if (before.endsWith(triggerToken)) {
-              const delRange = document.createRange();
-              delRange.setStart(container, offset - tokLen);
-              delRange.setEnd(container, offset);
+        const cur = sel.getRangeAt(0);
+        if (cur.startContainer === editor || editor.contains(cur.startContainer)) {
+          activeRange = cur.cloneRange();
+        }
+      }
+      if (
+        !activeRange &&
+        projectPickerSavedRange &&
+        (projectPickerSavedRange.startContainer === editor ||
+          editor.contains(projectPickerSavedRange.startContainer))
+      ) {
+        activeRange = projectPickerSavedRange.cloneRange();
+      }
+
+      // 若整框原本只有触发词（例如空框直接打 //mcp 插入 @Mac 提示词），直接走 setEditorText 支持芯片注入与多行段落
+      const rawTrimmed = getEditorRawText(editor);
+      if (tokLen > 0 && rawTrimmed === tok) {
+        setEditorText(editor, finalText);
+        if (desiredCaretOffset === finalText.length) {
+          placeCaretAtEnd(editor);
+        }
+        return true;
+      }
+
+      if (sel && activeRange) {
+        const delRange = tokLen > 0 ? buildBackwardTriggerRange(editor, activeRange, tok) : activeRange;
+        if (delRange) {
+          sel.removeAllRanges();
+          sel.addRange(delRange);
+          const hasMultiline = finalText.includes('\n');
+          const hasCustomCaret = desiredCaretOffset !== finalText.length;
+          let execOk = false;
+          if (!hasMultiline && !hasCustomCaret && typeof document.execCommand === 'function') {
+            try {
+              execOk = Boolean(document.execCommand('insertText', false, finalText));
+            } catch (_) {
+              execOk = false;
+            }
+          }
+          if (!execOk) {
+            delRange.deleteContents();
+            if (!hasMultiline) {
+              const tn = document.createTextNode(finalText);
+              delRange.insertNode(tn);
+              const after = document.createRange();
+              after.setStart(tn, desiredCaretOffset);
+              after.collapse(true);
               sel.removeAllRanges();
-              sel.addRange(delRange);
-              const ok = document.execCommand('insertText', false, insertText);
-              if (!ok) {
-                delRange.deleteContents();
-                const tn = document.createTextNode(insertText);
-                delRange.insertNode(tn);
+              sel.addRange(after);
+            } else {
+              const lines = finalText.split('\n');
+              const frag = document.createDocumentFragment();
+              let lastNode = null;
+              lines.forEach((line, idx) => {
+                if (idx > 0) {
+                  const br = document.createElement('br');
+                  frag.appendChild(br);
+                  lastNode = br;
+                }
+                if (line.length > 0) {
+                  const tn = document.createTextNode(line);
+                  frag.appendChild(tn);
+                  lastNode = tn;
+                }
+              });
+              delRange.insertNode(frag);
+              if (lastNode) {
                 const after = document.createRange();
-                after.setStartAfter(tn);
+                if (lastNode.nodeType === Node.TEXT_NODE) {
+                  after.setStart(lastNode, lastNode.textContent.length);
+                } else {
+                  after.setStartAfter(lastNode);
+                }
                 after.collapse(true);
                 sel.removeAllRanges();
                 sel.addRange(after);
-                editor.dispatchEvent(
-                  new InputEvent('input', {
-                    bubbles: true,
-                    cancelable: true,
-                    inputType: 'insertText',
-                    data: insertText,
-                  })
-                );
               }
-              editor.classList.remove('ql-blank');
-              return true;
+            }
+            try {
+              editor.dispatchEvent(
+                new InputEvent('input', {
+                  bubbles: true,
+                  cancelable: true,
+                  inputType: 'insertText',
+                  data: finalText,
+                })
+              );
+            } catch (_) {
+              editor.dispatchEvent(new Event('input', { bubbles: true }));
             }
           }
-          const ok = document.execCommand('insertText', false, insertText);
-          if (ok) {
-            editor.classList.remove('ql-blank');
-            return true;
-          }
+          editor.classList.remove('ql-blank');
+          return true;
         }
       }
-      // 选区失效时的温和回退（追加到末尾）
-      const existing = getEditorRawText(editor);
-      if (tokLen > 0 && existing.endsWith(triggerToken)) {
-        setEditorText(editor, existing.slice(0, -tokLen) + insertText);
-      } else if (!existing) {
-        setEditorText(editor, insertText);
+
+      // 选区彻底丢失时的安全回退（精确定位最后一个触发词替换，不破坏多行上下文）
+      const fullWithBreaks = extractRichTextBeforePoint(editor, editor, editor.childNodes.length).replace(/\n+$/, '');
+      if (tokLen > 0) {
+        const idx = fullWithBreaks.lastIndexOf(tok);
+        if (idx >= 0) {
+          const nextFull = fullWithBreaks.slice(0, idx) + finalText + fullWithBreaks.slice(idx + tokLen);
+          setEditorText(editor, nextFull);
+          placeCaretAtEnd(editor);
+          return true;
+        }
+      }
+      if (!fullWithBreaks.trim()) {
+        setEditorText(editor, finalText);
       } else {
-        const sep = existing.endsWith(' ') || existing.endsWith('\n') ? '' : ' ';
-        setEditorText(editor, `${existing}${sep}${insertText}`);
+        const sep = fullWithBreaks.endsWith(' ') || fullWithBreaks.endsWith('\n') ? '' : ' ';
+        setEditorText(editor, `${fullWithBreaks}${sep}${finalText}`);
       }
       placeCaretAtEnd(editor);
       return true;
@@ -7629,6 +8302,8 @@
     if (!projectPickerEl) {
       projectPickerEl = document.createElement('div');
       projectPickerEl.id = 'gemini-aa-project-picker';
+    }
+    if (!projectPickerEl.isConnected || projectPickerEl.parentElement !== uiRoot) {
       uiRoot.appendChild(projectPickerEl);
     }
     if (!projectManagerEl) {
@@ -7639,39 +8314,49 @@
           closeProjectManager();
         }
       });
+    }
+    if (!projectManagerEl.isConnected || projectManagerEl.parentElement !== uiRoot) {
       uiRoot.appendChild(projectManagerEl);
     }
   }
 
   function positionProjectPicker() {
     if (!projectPickerEl || !projectPickerOpen) return;
-    const anchor =
-      document.querySelector('input-area-v2, .input-area-container, rich-textarea') || getEditor();
-    if (anchor) {
-      const rect = anchor.getBoundingClientRect();
-      if (rect.width > 120 && rect.top > 80 && rect.top < window.innerHeight) {
-        const bottomPx = Math.max(96, Math.round(window.innerHeight - rect.top + 14));
-        const centerX = Math.round(rect.left + rect.width / 2);
-        projectPickerEl.style.bottom = `${bottomPx}px`;
-        projectPickerEl.style.left = `${centerX}px`;
-        projectPickerEl.style.transform = 'translateX(-50%)';
-        projectPickerEl.style.width = `${Math.min(540, Math.max(320, Math.round(rect.width)))}px`;
-        return;
+    positionFloatingPickerAboveEditor(projectPickerEl, projectPickerEditor, 540, 330);
+  }
+
+  function captureEditorSelectionRange(editor) {
+    if (!editor) return null;
+    try {
+      const sel = window.getSelection();
+      if (sel && sel.rangeCount > 0) {
+        const r = sel.getRangeAt(0);
+        if (r.startContainer === editor || editor.contains(r.startContainer)) {
+          return r.cloneRange();
+        }
       }
-    }
-    projectPickerEl.style.bottom = '130px';
-    projectPickerEl.style.left = '50%';
-    projectPickerEl.style.transform = 'translateX(-50%)';
+    } catch (_) {}
+    return null;
   }
 
   function openProjectPicker(editor, query = '', matchToken = '') {
+    ensureProjectsLoaded();
+    ensurePromptsLoaded();
     ensureProjectUI();
     if (!projectPickerEl) return;
     closePromptPicker(false);
-    projectPickerEditor = editor || getEditor();
+    const targetEditor = editor || getEditor();
+    const queryChanged = !projectPickerOpen || projectPickerQuery !== query;
+    projectPickerEditor = targetEditor;
+    const latestRange = captureEditorSelectionRange(targetEditor);
+    if (latestRange) {
+      projectPickerSavedRange = latestRange;
+    }
     projectPickerQuery = query;
     projectPickerMatchToken = matchToken;
-    projectPickerActiveIdx = 0;
+    if (queryChanged) {
+      projectPickerActiveIdx = 0;
+    }
     projectPickerOpen = true;
     if (document.documentElement?.dataset) {
       document.documentElement.dataset.gaProjectPickerOpen = '1';
@@ -7685,6 +8370,7 @@
     if (!projectPickerOpen) return;
     projectPickerOpen = false;
     projectPickerMatchToken = '';
+    projectPickerSavedRange = null;
     if (document.documentElement?.dataset) {
       delete document.documentElement.dataset.gaProjectPickerOpen;
     }
@@ -7707,9 +8393,65 @@
     item.useCount = (Number(item.useCount) || 0) + 1;
     item.lastUsedAt = Date.now();
     saveCustomProjects();
-    closeProjectPicker(false);
+    projectPickerDismissedSig = '';
     if (editor) {
       replaceProjectTriggerInEditor(editor, triggerTok, insertText);
+    }
+    closeProjectPicker(false);
+  }
+
+  function selectSlashPromptItem(promptItem, forceSend) {
+    if (!promptItem) return;
+    const editor = projectPickerEditor || getEditor();
+    const triggerTok = projectPickerMatchToken;
+    const rawContent = resolveMcpPlaceholders(promptItem.content || '');
+    const cursorIdx = rawContent.indexOf('{{cursor}}');
+    const finalContent = rawContent.replace('{{cursor}}', '');
+    promptItem.useCount = (Number(promptItem.useCount) || 0) + 1;
+    promptItem.updatedAt = Date.now();
+    saveCustomPrompts();
+    projectPickerDismissedSig = '';
+    if (editor) {
+      replaceProjectTriggerInEditor(
+        editor,
+        triggerTok,
+        finalContent,
+        cursorIdx >= 0 ? cursorIdx : null
+      );
+      const mentionToken = extractMentionTokenPrefix(finalContent);
+      if (mentionToken && editor.querySelector && !editor.querySelector('[data-at-mention-chip="true"]')) {
+        tryClickMentionDropdownOption(editor, mentionToken, 650);
+      }
+    }
+    closeProjectPicker(false);
+
+    const shouldSend = typeof forceSend === 'boolean' ? forceSend : Boolean(promptItem.autoSend);
+    if (shouldSend) {
+      window.setTimeout(() => {
+        const curEditor = getEditor();
+        if (!curEditor) return;
+        if (shouldInterceptForQueue(false)) {
+          const txt = getEditorRawText(curEditor);
+          if (txt) {
+            clearEditor(curEditor);
+            enqueuePrompt(txt);
+          }
+          return;
+        }
+        const sendBtn = getSendButton();
+        if (sendBtn && isButtonEnabled(sendBtn)) {
+          triggerClick(sendBtn);
+        }
+      }, 90);
+    }
+  }
+
+  function selectSlashEntry(entry, forceSend) {
+    if (!entry) return;
+    if (entry.kind === 'prompt') {
+      selectSlashPromptItem(entry.item, forceSend);
+    } else {
+      selectProjectItem(entry.item);
     }
   }
 
@@ -7721,18 +8463,31 @@
     top.className = 'gaa-pp-top';
     const title = document.createElement('span');
     title.style.cssText = 'font-weight:600;color:#81c995;white-space:nowrap;';
-    title.textContent = projectPickerQuery ? `📁 //${projectPickerQuery}` : '📁 常用项目 / 路径';
+    title.textContent = projectPickerQuery ? `⚡ //${projectPickerQuery}` : '⚡ // 快捷路径与提示词';
 
     const countTag = document.createElement('span');
     countTag.className = 'gaa-pp-tag';
-    countTag.textContent = `${customProjects.length} 个`;
+    countTag.textContent = `${customProjects.length} 路径 · ${customPrompts.length} 提示词`;
 
     const rightOps = document.createElement('span');
     rightOps.style.cssText = 'margin-left:auto;display:inline-flex;align-items:center;gap:5px;';
+    const promptMgrBtn = document.createElement('button');
+    promptMgrBtn.type = 'button';
+    promptMgrBtn.className = 'gaa-btn';
+    promptMgrBtn.textContent = '⚙️ 词库';
+    promptMgrBtn.title = '管理自定义提示词 / 恢复默认提示词';
+    promptMgrBtn.addEventListener('mousedown', (e) => e.preventDefault());
+    promptMgrBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      closeProjectPicker(false);
+      openPromptManager();
+    });
     const mgrBtn = document.createElement('button');
     mgrBtn.type = 'button';
     mgrBtn.className = 'gaa-btn active';
-    mgrBtn.textContent = '+ 添加 / 管理';
+    mgrBtn.textContent = '+ 路径';
+    mgrBtn.title = '添加或管理常用项目路径';
+    mgrBtn.addEventListener('mousedown', (e) => e.preventDefault());
     mgrBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       closeProjectPicker(false);
@@ -7742,42 +8497,63 @@
     closeBtn.type = 'button';
     closeBtn.className = 'gaa-icon-btn';
     closeBtn.textContent = '×';
+    closeBtn.addEventListener('mousedown', (e) => e.preventDefault());
     closeBtn.addEventListener('click', (e) => {
       e.stopPropagation();
+      if (projectPickerEditor) {
+        projectPickerDismissedSig = getTextBeforeCaretInEditor(projectPickerEditor);
+      }
       closeProjectPicker(true);
     });
-    rightOps.append(mgrBtn, closeBtn);
+    rightOps.append(promptMgrBtn, mgrBtn, closeBtn);
     top.append(title, countTag, rightOps);
 
     const listEl = document.createElement('div');
     listEl.className = 'gaa-pp-list';
-    const items = getFilteredProjects(projectPickerQuery);
-    if (items.length === 0) {
+    const entries = getCombinedSlashEntries(projectPickerQuery);
+    if (entries.length === 0) {
       const empty = document.createElement('div');
-      empty.style.cssText = 'padding:16px 12px;text-align:center;color:#9aa0a6;display:flex;flex-direction:column;gap:8px;align-items:center;';
+      empty.style.cssText =
+        'padding:16px 12px;text-align:center;color:#9aa0a6;display:flex;flex-direction:column;gap:8px;align-items:center;';
       const msg = document.createElement('span');
-      msg.textContent =
-        customProjects.length === 0
-          ? '尚未添加常用项目或目录路径（支持一次批量粘贴多行路径）'
-          : `没有匹配「${projectPickerQuery}」的路径`;
+      msg.textContent = projectPickerQuery
+        ? `没有匹配「${projectPickerQuery}」的项目路径或提示词`
+        : '暂无可用项目路径或提示词';
+      const btnRow = document.createElement('div');
+      btnRow.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap;justify-content:center;';
       const addBtn = document.createElement('button');
       addBtn.type = 'button';
       addBtn.className = 'gaa-btn active';
-      addBtn.textContent = '+ 添加常用项目路径';
+      addBtn.textContent = '+ 添加项目路径';
+      addBtn.addEventListener('mousedown', (e) => e.preventDefault());
       addBtn.addEventListener('click', (e) => {
         e.stopPropagation();
         closeProjectPicker(false);
         openProjectManager();
       });
-      empty.append(msg, addBtn);
+      const addPromptBtn = document.createElement('button');
+      addPromptBtn.type = 'button';
+      addPromptBtn.className = 'gaa-btn';
+      addPromptBtn.textContent = '⚙️ 管理提示词';
+      addPromptBtn.addEventListener('mousedown', (e) => e.preventDefault());
+      addPromptBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        closeProjectPicker(false);
+        openPromptManager();
+      });
+      btnRow.append(addBtn, addPromptBtn);
+      empty.append(msg, btnRow);
       listEl.appendChild(empty);
     } else {
-      if (projectPickerActiveIdx >= items.length) {
-        projectPickerActiveIdx = Math.max(0, items.length - 1);
+      if (projectPickerActiveIdx >= entries.length) {
+        projectPickerActiveIdx = Math.max(0, entries.length - 1);
       }
-      items.forEach((item, idx) => {
+      entries.forEach((entry, idx) => {
+        const item = entry.item;
+        const isPrompt = entry.kind === 'prompt';
         const row = document.createElement('div');
         row.className = `gaa-pp-item ${idx === projectPickerActiveIdx ? 'active' : ''}`;
+        row.dataset.entryKind = entry.kind;
         row.addEventListener('mouseenter', () => {
           projectPickerActiveIdx = idx;
           [...listEl.children].forEach((c, ci) => c.classList.toggle('active', ci === idx));
@@ -7786,7 +8562,7 @@
         row.addEventListener('click', (e) => {
           e.preventDefault();
           e.stopPropagation();
-          selectProjectItem(item);
+          selectSlashEntry(entry, e.shiftKey ? true : undefined);
         });
 
         const main = document.createElement('div');
@@ -7799,29 +8575,61 @@
           idxSpan.textContent = String(idx + 1);
           head.appendChild(idxSpan);
         }
-        const nameSpan = document.createElement('span');
-        nameSpan.className = 'gaa-pp-title';
-        nameSpan.textContent = item.name;
-        head.appendChild(nameSpan);
-        if (item.tags) {
-          const tTag = document.createElement('span');
-          tTag.className = 'gaa-pp-tag';
-          tTag.textContent = item.tags;
-          head.appendChild(tTag);
-        }
-        if (item.useCount > 0) {
-          const uTag = document.createElement('span');
-          uTag.className = 'gaa-pp-tag send';
-          uTag.textContent = `×${item.useCount}`;
-          head.appendChild(uTag);
+
+        if (isPrompt) {
+          const nameSpan = document.createElement('span');
+          nameSpan.className = 'gaa-pp-title';
+          nameSpan.textContent = `⚡ ${item.pinned ? '📌 ' : ''}${resolveMcpPlaceholders(item.title)}`;
+          head.appendChild(nameSpan);
+          if (item.category) {
+            const cTag = document.createElement('span');
+            cTag.className = 'gaa-pp-tag';
+            cTag.textContent = item.category;
+            head.appendChild(cTag);
+          }
+          if (item.shortcut) {
+            const scTag = document.createElement('span');
+            scTag.className = 'gaa-pp-tag';
+            scTag.style.cssText = 'background:rgba(255,255,255,0.08);color:#bdc1c6;';
+            scTag.textContent = `#${item.shortcut}`;
+            head.appendChild(scTag);
+          }
+          if (item.autoSend) {
+            const sendTag = document.createElement('span');
+            sendTag.className = 'gaa-pp-tag send';
+            sendTag.textContent = '⚡直发';
+            head.appendChild(sendTag);
+          }
+          const previewDiv = document.createElement('div');
+          previewDiv.className = 'gaa-pp-preview';
+          const summaryText = buildPromptSummary(item);
+          previewDiv.textContent = summaryText;
+          row.title = summaryText;
+          main.append(head, previewDiv);
+        } else {
+          const nameSpan = document.createElement('span');
+          nameSpan.className = 'gaa-pp-title';
+          nameSpan.textContent = `📁 ${item.name}`;
+          head.appendChild(nameSpan);
+          if (item.tags) {
+            const tTag = document.createElement('span');
+            tTag.className = 'gaa-pp-tag';
+            tTag.textContent = item.tags;
+            head.appendChild(tTag);
+          }
+          if (item.useCount > 0) {
+            const uTag = document.createElement('span');
+            uTag.className = 'gaa-pp-tag send';
+            uTag.textContent = `×${item.useCount}`;
+            head.appendChild(uTag);
+          }
+          const pathDiv = document.createElement('div');
+          pathDiv.className = 'gaa-pj-path';
+          pathDiv.textContent = item.path;
+          pathDiv.title = item.path;
+          main.append(head, pathDiv);
         }
 
-        const pathDiv = document.createElement('div');
-        pathDiv.className = 'gaa-pj-path';
-        pathDiv.textContent = item.path;
-        pathDiv.title = item.path;
-
-        main.append(head, pathDiv);
         row.appendChild(main);
         listEl.appendChild(row);
         if (idx === projectPickerActiveIdx) {
@@ -7835,7 +8643,7 @@
     const foot = document.createElement('div');
     foot.className = 'gaa-pp-foot';
     const fLeft = document.createElement('span');
-    fLeft.textContent = `↑↓ 选择 · Enter/Tab 插入「${settings.projectInsertPrefix || ''}<路径>」`;
+    fLeft.textContent = '↑↓ 选择 · Enter/Tab 替换插入 · Shift+Enter 直发提示词';
     const fRight = document.createElement('span');
     fRight.textContent = 'Esc 关闭';
     foot.append(fLeft, fRight);
@@ -7844,6 +8652,7 @@
   }
 
   function openProjectManager(editId) {
+    ensureProjectsLoaded();
     ensureProjectUI();
     if (!projectManagerEl) return;
     projectManagerOpen = true;
@@ -8213,7 +9022,7 @@
     const tip = document.createElement('div');
     tip.style.cssText = 'font-size:11px;color:#9aa0a6;line-height:1.5;margin-top:4px;';
     tip.textContent =
-      '💡 用法：在输入框开头或空格后输入 // + 关键词（如 //paper）即可模糊搜索并按 Enter 一键插入；输 https:// 网址时不会误触发。';
+      '💡 用法：在输入框任意行首、行中或空格后输入 // + 关键词（如 //paper 或 //plan）即可同时检索路径与快捷提示词并一键插入；输 https:// 网址不会误触发。';
 
     form.append(formTitle, pathInput, nameInput, tagsInput, prefixLbl, prefixInput, formBtns, tip);
     rightCol.appendChild(form);
@@ -8223,81 +9032,193 @@
     projectManagerEl.appendChild(card);
   }
 
-  function setupProjectPickerListeners() {
-    const checkTrigger = (editor) => {
-      if (!settings.projectPickerEnabled || projectPickerComposing || isScriptSubmitting) {
-        if (projectPickerOpen) closeProjectPicker(false);
+  function evaluateEditorSlashTrigger(editor, options = {}) {
+    const isPassive = Boolean(options.passive);
+    if (!settings.projectPickerEnabled || isScriptSubmitting) {
+      if (projectPickerOpen) closeProjectPicker(false);
+      return;
+    }
+    if (!editor || !editor.isConnected) {
+      if (projectPickerOpen) closeProjectPicker(false);
+      return;
+    }
+    // IME 组词自愈：超时 5s 或收到非组词编辑事件时自动解除卡死状态
+    if (projectPickerComposing) {
+      if (options.forceClearComposing || Date.now() - projectPickerComposingAt > 5000) {
+        projectPickerComposing = false;
+      } else if (!projectPickerOpen) {
         return;
       }
-      if (!editor) return;
-      const before = getTextBeforeCaretInEditor(editor);
-      const m = before.match(PROJECT_TRIGGER_RE);
-      if (!m) {
-        if (projectPickerOpen) closeProjectPicker(false);
-        return;
+    }
+    const before = getTextBeforeCaretInEditor(editor);
+    if (!isPassive && projectPickerDismissedSig && before !== projectPickerDismissedSig) {
+      projectPickerDismissedSig = '';
+    }
+    const hit = matchSlashTriggerBeforeCaret(before);
+    if (!hit) {
+      if (!projectPickerComposing && projectPickerOpen) {
+        closeProjectPicker(false);
       }
-      const matchToken = m[1]; // '//query'
-      const query = m[2] || '';
-      openProjectPicker(editor, query, matchToken);
-    };
+      return;
+    }
+    if (isPassive && projectPickerDismissedSig && before === projectPickerDismissedSig) {
+      return;
+    }
+    openProjectPicker(editor, hit.query, hit.matchToken);
+  }
 
+  function scheduleFocusedEditorSlashCheck(passive = true, delayMs = 24) {
+    if (editorMutationCheckTimer) {
+      clearTimeout(editorMutationCheckTimer);
+    }
+    editorMutationCheckTimer = window.setTimeout(() => {
+      editorMutationCheckTimer = null;
+      if (!settings.projectPickerEnabled || isScriptSubmitting) return;
+      const ed =
+        resolveActiveOrSelectedEditor() || (projectPickerOpen ? projectPickerEditor : null);
+      if (ed && ed.isConnected) {
+        evaluateEditorSlashTrigger(ed, { passive });
+      }
+    }, delayMs);
+  }
+
+  function setupProjectPickerListeners() {
     document.addEventListener(
       'compositionstart',
       (e) => {
-        const editor = getEditor();
-        if (editor && e.target && (e.target === editor || editor.contains(e.target))) {
+        const editor = resolveEditorFromEventTarget(e.target);
+        if (editor) {
           projectPickerComposing = true;
-        }
-      },
-      true
-    );
-    document.addEventListener(
-      'compositionend',
-      (e) => {
-        const editor = getEditor();
-        if (editor && e.target && (e.target === editor || editor.contains(e.target))) {
-          projectPickerComposing = false;
-          window.setTimeout(() => checkTrigger(editor), 0);
+          projectPickerComposingAt = Date.now();
         }
       },
       true
     );
 
-    const onEditorUpdate = (e) => {
-      const editor = getEditor();
-      if (!editor || !e.target) return;
-      if (e.target === editor || editor.contains(e.target)) {
-        checkTrigger(editor);
+    const endComposition = (e) => {
+      projectPickerComposing = false;
+      const editor = resolveEditorFromEventTarget(e?.target) || getEditor();
+      if (editor) {
+        window.setTimeout(() => evaluateEditorSlashTrigger(editor, { forceClearComposing: true }), 0);
       }
     };
-    document.addEventListener('input', onEditorUpdate, true);
+    document.addEventListener('compositionend', endComposition, true);
+    document.addEventListener('compositioncancel', endComposition, true);
+
+    // 失焦时重置组词锁，防止组词中途切窗口/失焦后永久卡死；若点击的是面板自身则不误关
     document.addEventListener(
-      'keyup',
+      'focusout',
       (e) => {
-        if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Enter' || e.key === 'Tab' || e.key === 'Escape') {
+        if (projectPickerComposing) {
+          projectPickerComposing = false;
+        }
+        if (!projectPickerOpen) return;
+        const rel = e.relatedTarget;
+        if (rel && projectPickerEl && projectPickerEl.contains(rel)) {
           return;
         }
-        onEditorUpdate(e);
       },
       true
     );
+
+    document.addEventListener(
+      'focusin',
+      (e) => {
+        const editor = resolveEditorFromEventTarget(e.target);
+        if (editor) {
+          projectPickerComposing = false;
+          scheduleFocusedEditorSlashCheck(true, 16);
+        }
+      },
+      true
+    );
+
+    document.addEventListener(
+      'input',
+      (e) => {
+        const editor = resolveEditorFromEventTarget(e.target);
+        if (!editor) return;
+        const nonComposingInput =
+          e.isComposing === false &&
+          (!e.inputType || !String(e.inputType).toLowerCase().includes('composition'));
+        projectPickerDismissedSig = '';
+        evaluateEditorSlashTrigger(editor, {
+          passive: false,
+          forceClearComposing: nonComposingInput,
+        });
+      },
+      true
+    );
+
+    // 粘贴 / 剪切：兼容 Quill / ProseMirror 拦截 paste 后异步写入 Delta 的场景
+    const onClipboardEdit = (e) => {
+      const editor = resolveEditorFromEventTarget(e.target) || resolveActiveOrSelectedEditor();
+      if (!editor) return;
+      projectPickerComposing = false;
+      projectPickerDismissedSig = '';
+      for (const delay of [0, 45, 140]) {
+        window.setTimeout(() => evaluateEditorSlashTrigger(editor, { passive: false }), delay);
+      }
+    };
+    document.addEventListener('paste', onClipboardEdit, true);
+    document.addEventListener('cut', onClipboardEdit, true);
+
+    document.addEventListener(
+      'keyup',
+      (e) => {
+        if (
+          e.key === 'ArrowDown' ||
+          e.key === 'ArrowUp' ||
+          e.key === 'Enter' ||
+          e.key === 'Tab' ||
+          e.key === 'Escape' ||
+          e.key === 'Shift' ||
+          e.key === 'Control' ||
+          e.key === 'Alt' ||
+          e.key === 'Meta'
+        ) {
+          return;
+        }
+        const editor = resolveEditorFromEventTarget(e.target);
+        if (!editor) return;
+        const isNavKey =
+          e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home' || e.key === 'End';
+        evaluateEditorSlashTrigger(editor, {
+          passive: isNavKey,
+          forceClearComposing: e.isComposing === false && e.keyCode !== 229,
+        });
+      },
+      true
+    );
+
+    // 光标点击移动或回退到已有 //token 末尾时自动响应
+    document.addEventListener('selectionchange', () => {
+      if (!settings.projectPickerEnabled || isScriptSubmitting || projectPickerComposing) return;
+      const activeEd = resolveActiveOrSelectedEditor();
+      if (!activeEd) return;
+      scheduleFocusedEditorSlashCheck(true, 28);
+    });
 
     document.addEventListener(
       'keydown',
       (e) => {
         if (!projectPickerOpen) return;
-        const items = getFilteredProjects(projectPickerQuery);
+        if (e.isComposing || e.keyCode === 229) return;
+        const entries = getCombinedSlashEntries(projectPickerQuery);
         if (e.key === 'Escape') {
           e.preventDefault();
           e.stopPropagation();
+          if (projectPickerEditor) {
+            projectPickerDismissedSig = getTextBeforeCaretInEditor(projectPickerEditor);
+          }
           closeProjectPicker(true);
           return;
         }
         if (e.key === 'ArrowDown') {
           e.preventDefault();
           e.stopPropagation();
-          if (items.length > 0) {
-            projectPickerActiveIdx = (projectPickerActiveIdx + 1) % items.length;
+          if (entries.length > 0) {
+            projectPickerActiveIdx = (projectPickerActiveIdx + 1) % entries.length;
             renderProjectPicker();
           }
           return;
@@ -8305,20 +9226,22 @@
         if (e.key === 'ArrowUp') {
           e.preventDefault();
           e.stopPropagation();
-          if (items.length > 0) {
-            projectPickerActiveIdx = (projectPickerActiveIdx - 1 + items.length) % items.length;
+          if (entries.length > 0) {
+            projectPickerActiveIdx = (projectPickerActiveIdx - 1 + entries.length) % entries.length;
             renderProjectPicker();
           }
           return;
         }
         if (e.key === 'Enter' || e.key === 'Tab') {
-          if (items.length > 0) {
+          if (entries.length > 0) {
             e.preventDefault();
             e.stopPropagation();
             if (typeof e.stopImmediatePropagation === 'function') {
               e.stopImmediatePropagation();
             }
-            selectProjectItem(items[projectPickerActiveIdx] || items[0]);
+            const chosen = entries[projectPickerActiveIdx] || entries[0];
+            const forceSend = e.key === 'Enter' && e.shiftKey ? true : e.key === 'Tab' ? false : undefined;
+            selectSlashEntry(chosen, forceSend);
           }
         }
       },
@@ -8330,6 +9253,10 @@
         loadCustomProjects();
         if (projectPickerOpen) renderProjectPicker();
         if (projectManagerOpen) renderProjectManager();
+      }
+      if (e.key === STORAGE_PROMPTS_KEY) {
+        loadCustomPrompts();
+        if (projectPickerOpen) renderProjectPicker();
       }
     });
   }
@@ -8422,7 +9349,7 @@
     if (isScriptSubmitting || (e && e.isTrusted === false)) {
       return;
     }
-    const editor = getEditor();
+    const editor = resolveEditorFromEventTarget(e?.target) || getEditor();
     if (!editor) {
       return;
     }
@@ -8451,14 +9378,16 @@
       const segTxt = normalizeText(segBtn).toLowerCase();
       if (segTxt === '对话' || segTxt === 'chat') {
         taskModeAppliedForSession = true;
+        cachedEditorEl = null;
       }
     }
-    // 用户点击「发起新对话」按钮时，重置任务模式标记
+    // 用户点击「发起新对话」按钮时，重置任务模式标记与编辑器缓存
     const newChatBtn = e.target?.closest?.(
       'a[aria-label*="新对话"], button[aria-label*="新对话"], a[aria-label*="New chat" i], button[aria-label*="New chat" i], [data-test-id="new-chat-button"]'
     );
     if (newChatBtn && e.isTrusted) {
       taskModeAppliedForSession = false;
+      cachedEditorEl = null;
     }
     if (popoverOpen && popoverEl && badgeBtn && !popoverEl.contains(e.target) && !badgeBtn.contains(e.target)) {
       popoverOpen = false;
@@ -8474,12 +9403,16 @@
     ) {
       closeQuotaPopover();
     }
+    const clickedInComposer = Boolean(
+      resolveEditorFromEventTarget(e.target) ||
+        (e.target?.closest?.(COMPOSER_ROOT_SELECTOR) && !e.target?.closest?.('button, a, [role="button"]'))
+    );
     if (
       promptPickerOpen &&
       promptPickerEl &&
       !promptPickerEl.contains(e.target) &&
       !(popoverEl && popoverEl.contains(e.target)) &&
-      !(getEditor() && (e.target === getEditor() || getEditor().contains(e.target)))
+      !clickedInComposer
     ) {
       closePromptPicker(false);
     }
@@ -8488,7 +9421,7 @@
       projectPickerEl &&
       !projectPickerEl.contains(e.target) &&
       !(popoverEl && popoverEl.contains(e.target)) &&
-      !(getEditor() && (e.target === getEditor() || getEditor().contains(e.target)))
+      !clickedInComposer
     ) {
       closeProjectPicker(false);
     }
@@ -8501,15 +9434,21 @@
   });
 
   const observer = new MutationObserver((mutations) => {
-    const hasExternalMutation = mutations.some(
-      (m) => {
-        const t = m.target;
-        if (uiRoot && uiRoot.contains(t)) return false;
-        const el = t && t.nodeType === 1 ? t : t?.parentElement;
-        if (el && el.closest && el.closest('rich-textarea, .ql-editor')) return false;
-        return true;
+    let hasExternalMutation = false;
+    let hasEditorInternalMutation = false;
+    for (const m of mutations) {
+      const t = m.target;
+      if (uiRoot && uiRoot.contains(t)) continue;
+      const el = t && t.nodeType === 1 ? t : t?.parentElement;
+      if (el && el.closest && el.closest('rich-textarea, .ql-editor, .ProseMirror')) {
+        hasEditorInternalMutation = true;
+        continue;
       }
-    );
+      hasExternalMutation = true;
+    }
+    if (hasEditorInternalMutation && !isScriptSubmitting) {
+      scheduleFocusedEditorSlashCheck(true, 30);
+    }
     if (hasExternalMutation) {
       scheduleScan();
     }

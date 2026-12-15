@@ -5,16 +5,20 @@
 </p>
 
 <p align="center">
-  <a href="https://raw.githubusercontent.com/myh333777/gemini-auto-allow-userscript/main/gemini-mcp-auto-allow.user.js"><img src="https://img.shields.io/badge/%E4%B8%80%E9%94%AE%E5%AE%89%E8%A3%85_Userscript-v5.0.0-2B5B84?style=for-the-badge&amp;logo=tampermonkey&amp;logoColor=white" alt="一键安装 Userscript v5.0.0"></a>
+  <a href="https://raw.githubusercontent.com/myh333777/gemini-auto-allow-userscript/main/gemini-mcp-auto-allow.user.js"><img src="https://img.shields.io/badge/%E4%B8%80%E9%94%AE%E5%AE%89%E8%A3%85_Userscript-v5.1.0-2B5B84?style=for-the-badge&amp;logo=tampermonkey&amp;logoColor=white" alt="一键安装 Userscript v5.1.0"></a>
 </p>
 
 <p align="center">
-  <a href="https://raw.githubusercontent.com/myh333777/gemini-auto-allow-userscript/main/gemini-mcp-auto-allow.user.js"><img src="https://img.shields.io/badge/Version-v5.0.0-3776AB?style=flat-square" alt="Version v5.0.0"></a>
+  <a href="https://raw.githubusercontent.com/myh333777/gemini-auto-allow-userscript/main/gemini-mcp-auto-allow.user.js"><img src="https://img.shields.io/badge/Version-v5.1.0-3776AB?style=flat-square" alt="Version v5.1.0"></a>
   <img src="https://img.shields.io/badge/Target-gemini.google.com-4B5563?style=flat-square" alt="Target gemini.google.com">
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-22C55E?style=flat-square" alt="License: MIT"></a>
 </p>
 
-## 核心功能（v5.0.0）
+## 核心功能（v5.1.0）
+
+- **v5.1.0 提示词词库恢复默认 & `//` 快捷面板全场景稳定性加固**：
+  - **自定义提示词「↺ 恢复默认」**：在自定义提示词管理面板顶栏及右下角控制台「更多设置」新增「恢复默认」按钮（含二次确认与完成状态条），一键重置为内置默认提示词并同步持久化（`localStorage` + `GM_setValue` 双端同步）与即时刷新所有面板，不影响现有增删改与 JSON 导入导出。
+  - **`//` 快捷面板升级与偶发不弹出根治**：`//` 触发面板现同时支持检索与一键插入**常用项目路径**和**快捷提示词**（如 `//plan`、`//mcp`）；彻底修复跨段落 `<p>/<br>` 多行前文换行丢失、行中无空格输入、`@MCP` 芯片后紧接 `//`、中文输入法 IME 组词锁死、Quill/ProseMirror 粘贴与删除回退、SPA 切换后旧编辑器引用、高输入框视口顶部裁剪以及浮层节点重建孤儿化导致的偶发不弹出问题（输入 `https://` 等协议网址仍精准豁免）。
 
 - **v5.0.0 独立网页版全面升级（零本地服务依赖）**：
   - **`//` 快捷项目与路径库**：在输入框开头或空格后输入 `//` 加关键词即可模糊搜索本地保存的常用项目路径，按 `Enter`/`Tab` 精确替换并附上可配置前缀（默认 `项目路径:`）；支持批量粘贴多行路径自动提取目录名、JSON 导入导出，且输入 `https://` 网址时不会误触发。
