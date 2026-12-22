@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini MCP & Task Auto Always Allow (+ Prompt Queue & Multi-Tab)
 // @namespace    https://github.com/myh333777/gemini-auto-allow-userscript
-// @version      5.2.0
+// @version      5.2.1
 // @description  全能 Gemini 网页版增强助手：发送前自动识别补全 @MCP 芯片（默认 @Mac，支持自定义如 @mac3/@Win）；MCP 不可用/未附带 @MCP/工具调用数量上限自动补全续跑；多账号 5小时/周度额度监控（Free/Pro/Ultra 识别 + 限额熔断推荐切号）；// 快捷项目路径与提示词 JSON 导入导出；假小旗 24 小时静默与空任务过滤；纯推广弹窗自动 Esc 放行；S1+S2（vllm-sr/auto）精准代答；自动审批、消息排队与多标签总览。
 // @author       myh333777
 // @match        https://gemini.google.com/*
@@ -21,7 +21,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '5.2.0';
+  const SCRIPT_VERSION = '5.2.1';
 
   // 双注入防冲突护栏（避免与扩展或重复脚本同时运行造成双份浮窗与抢发）
   if (
@@ -5015,6 +5015,128 @@
     positionQueueDock();
   }
 
+  function exportAllConfigBundleJson() {
+    const safeSettings = { ...settings };
+    const payload = JSON.stringify(
+      {
+        schema: 'gemini-auto-allow-bundle-v1',
+        exportedAt: new Date().toISOString(),
+        scriptVersion: SCRIPT_VERSION,
+        settings: safeSettings,
+        prompts: customPrompts,
+        projects: customProjects,
+      },
+      null,
+      2
+    );
+    const blob = new Blob([payload], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    const d = new Date();
+    const stamp = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
+    a.href = url;
+    a.download = `gemini-auto-allow-bundle-${stamp}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  function applyImportedBundleObject(parsed) {
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return null;
+    }
+    let settingsApplied = 0;
+    let promptsAdded = 0;
+    let projectsAdded = 0;
+
+    if (parsed.settings && typeof parsed.settings === 'object') {
+      const allowedKeys = Object.keys(DEFAULT_SETTINGS);
+      for (const k of allowedKeys) {
+        if (Object.prototype.hasOwnProperty.call(parsed.settings, k)) {
+          if (k === 'decisionApiKey' && !String(parsed.settings[k] || '').trim()) {
+            continue;
+          }
+          settings[k] = parsed.settings[k];
+          settingsApplied += 1;
+        }
+      }
+      settings.mcpMentionName = normalizeMcpName(settings.mcpMentionName);
+      saveSettings();
+    }
+
+    if (Array.isArray(parsed.prompts)) {
+      const existingPromptKeys = new Set(customPrompts.map((x) => `${x.title}\u0000${x.content}`));
+      for (const item of parsed.prompts) {
+        if (!item || typeof item.content !== 'string' || !item.content.trim()) continue;
+        const title = String(item.title || '导入提示词').trim();
+        const key = `${title}\u0000${item.content}`;
+        if (existingPromptKeys.has(key)) continue;
+        existingPromptKeys.add(key);
+        customPrompts.push({
+          id: `p_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          title,
+          category: String(item.category || '常用').trim() || '常用',
+          shortcut: String(item.shortcut || '').trim(),
+          summary: String(item.summary || '').trim(),
+          content: String(item.content),
+          pinned: Boolean(item.pinned),
+          autoSend: Boolean(item.autoSend),
+          useCount: Number(item.useCount) || 0,
+          updatedAt: Date.now(),
+        });
+        promptsAdded += 1;
+      }
+      if (promptsAdded > 0) saveCustomPrompts();
+    }
+
+    if (Array.isArray(parsed.projects)) {
+      const existingPaths = new Set(customProjects.map((x) => x.path));
+      for (const item of parsed.projects) {
+        if (!item || typeof item.path !== 'string' || !item.path.trim()) continue;
+        const pStr = item.path.trim();
+        if (existingPaths.has(pStr)) continue;
+        existingPaths.add(pStr);
+        customProjects.push({
+          id: `pj_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          name: String(item.name || '').trim() || extractProjectNameFromPath(pStr),
+          path: pStr,
+          tags: String(item.tags || '').trim(),
+          useCount: Number(item.useCount) || 0,
+          lastUsedAt: Number(item.lastUsedAt) || 0,
+        });
+        projectsAdded += 1;
+      }
+      if (projectsAdded > 0) saveCustomProjects();
+    }
+
+    return { settingsApplied, promptsAdded, projectsAdded };
+  }
+
+  function importAllConfigBundleFromFile(file, onDone) {
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const parsed = JSON.parse(String(reader.result || '{}'));
+        const summary = applyImportedBundleObject(parsed);
+        if (!summary) {
+          alert('导入失败：全套配置 JSON 顶层必须是对象格式（含 settings / prompts / projects）。');
+          return;
+        }
+        markInjected();
+        renderPopover();
+        if (onDone) onDone(summary);
+        alert(
+          `全套配置导入完成：\n• 设置项更新：${summary.settingsApplied} 项\n• 新增提示词：${summary.promptsAdded} 条\n• 新增项目路径：${summary.projectsAdded} 个`
+        );
+      } catch (err) {
+        alert(`导入失败：${err?.message || 'JSON 解析错误'}`);
+      }
+    };
+    reader.readAsText(file, 'utf-8');
+  }
+
   function renderPopover() {
     if (!popoverEl) {
       return;
@@ -5239,6 +5361,40 @@
     });
     keyBar.append(keyBarTxt, replaceKeyBtn);
     popoverEl.appendChild(keyBar);
+
+    // 一键导入/导出全套配置（设置 + 提示词 + 项目路径）
+    const bundleBar = document.createElement('div');
+    bundleBar.style.cssText =
+      'display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:6px;padding:5px 8px;border-radius:8px;background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.1);font-size:11px;';
+    const bundleLbl = document.createElement('span');
+    bundleLbl.style.cssText = 'color:#bdc1c6;';
+    bundleLbl.textContent = '配置包 (设置+提示词+路径)';
+    const bundleOps = document.createElement('span');
+    bundleOps.style.cssText = 'display:inline-flex;gap:4px;';
+    const bundleFileInput = document.createElement('input');
+    bundleFileInput.type = 'file';
+    bundleFileInput.accept = '.json,application/json';
+    bundleFileInput.style.display = 'none';
+    bundleFileInput.addEventListener('change', () => {
+      const f = bundleFileInput.files && bundleFileInput.files[0];
+      if (f) importAllConfigBundleFromFile(f);
+      bundleFileInput.value = '';
+    });
+    const bundleImportBtn = document.createElement('button');
+    bundleImportBtn.type = 'button';
+    bundleImportBtn.className = 'gaa-icon-btn merged-on';
+    bundleImportBtn.textContent = '📥 导入JSON';
+    bundleImportBtn.title = '一键导入包含设置、提示词与项目路径的整合 JSON';
+    bundleImportBtn.addEventListener('click', () => bundleFileInput.click());
+    const bundleExportBtn = document.createElement('button');
+    bundleExportBtn.type = 'button';
+    bundleExportBtn.className = 'gaa-icon-btn';
+    bundleExportBtn.textContent = '📤 导出';
+    bundleExportBtn.title = '导出当前全部设置、提示词与项目路径为单个 JSON';
+    bundleExportBtn.addEventListener('click', exportAllConfigBundleJson);
+    bundleOps.append(bundleImportBtn, bundleExportBtn, bundleFileInput);
+    bundleBar.append(bundleLbl, bundleOps);
+    popoverEl.appendChild(bundleBar);
 
     if (settings.sidebarFlagWatch && sidebarCollapsedHint) {
       const tip = document.createElement('div');
@@ -6688,8 +6844,14 @@
     reader.onload = () => {
       try {
         const parsed = JSON.parse(String(reader.result || '[]'));
+        if (parsed && !Array.isArray(parsed) && typeof parsed === 'object' && (parsed.prompts || parsed.projects || parsed.settings)) {
+          const summary = applyImportedBundleObject(parsed);
+          if (onDone) onDone(summary ? summary.promptsAdded : 0);
+          alert(`已按全套配置包导入：设置 ${summary.settingsApplied} 项，提示词 +${summary.promptsAdded}，路径 +${summary.projectsAdded}`);
+          return;
+        }
         if (!Array.isArray(parsed)) {
-          alert('导入失败：JSON 顶层必须是数组格式。');
+          alert('导入失败：JSON 顶层必须是数组或全套配置对象格式。');
           return;
         }
         let added = 0;
@@ -9062,8 +9224,14 @@
       reader.onload = () => {
         try {
           const parsed = JSON.parse(String(reader.result || '[]'));
+          if (parsed && !Array.isArray(parsed) && typeof parsed === 'object' && (parsed.prompts || parsed.projects || parsed.settings)) {
+            const summary = applyImportedBundleObject(parsed);
+            renderProjectManager();
+            alert(`已按全套配置包导入：设置 ${summary.settingsApplied} 项，提示词 +${summary.promptsAdded}，路径 +${summary.projectsAdded}`);
+            return;
+          }
           if (!Array.isArray(parsed)) {
-            alert('导入失败：JSON 顶层必须是数组。');
+            alert('导入失败：JSON 顶层必须是数组或全套配置对象。');
             return;
           }
           const existing = new Set(customProjects.map((x) => x.path));
