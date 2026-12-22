@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini MCP & Task Auto Always Allow (+ Prompt Queue & Multi-Tab)
 // @namespace    https://github.com/myh333777/gemini-auto-allow-userscript
-// @version      5.2.2
+// @version      5.2.3
 // @description  全能 Gemini 网页版增强助手：发送前自动识别补全 @MCP 芯片（默认 @Mac，支持自定义如 @mac3/@Win）；MCP 不可用/未附带 @MCP/工具调用数量上限自动补全续跑；多账号 5小时/周度额度监控（Free/Pro/Ultra 识别 + 限额熔断推荐切号）；// 快捷项目路径与提示词 JSON 导入导出；假小旗 24 小时静默与空任务过滤；纯推广弹窗自动 Esc 放行；S1+S2（vllm-sr/auto）精准代答；自动审批、消息排队与多标签总览。
 // @author       myh333777
 // @match        https://gemini.google.com/*
@@ -21,7 +21,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '5.2.2';
+  const SCRIPT_VERSION = '5.2.3';
 
   // 双注入防冲突护栏（避免与扩展或重复脚本同时运行造成双份浮窗与抢发）
   if (
@@ -797,6 +797,154 @@
     });
   }
 
+  const MENTION_CHIP_SELECTOR = '[data-at-mention-chip="true"], [data-chip-raw-text], .inline-chip';
+  const CUSTOM_MCP_KEY_RE = /(?:^|:)custom[_-]mcp(?:__|[-:]|$)/i;
+  const MENTION_MENU_SELECTOR =
+    '.cdk-overlay-container button[role="menuitem"], .cdk-overlay-container [role="menuitem"], .cdk-overlay-container [data-item-key], .cdk-overlay-container .at-mentions-v2-item, [role="menuitem"], [role="option"], mat-option, .at-mention-item';
+
+  function hasMentionChip(editor) {
+    return Boolean(editor && editor.querySelector && editor.querySelector(MENTION_CHIP_SELECTOR));
+  }
+
+  function safeMenuClick(el) {
+    if (!el) return;
+    const opts = { bubbles: true, cancelable: true, composed: true, button: 0 };
+    try {
+      if (typeof PointerEvent === 'function') {
+        el.dispatchEvent(new PointerEvent('pointerdown', opts));
+      }
+      el.dispatchEvent(new MouseEvent('mousedown', opts));
+      if (typeof PointerEvent === 'function') {
+        el.dispatchEvent(new PointerEvent('pointerup', opts));
+      }
+      el.dispatchEvent(new MouseEvent('mouseup', opts));
+    } catch (_) {}
+    try {
+      el.click();
+    } catch (_) {}
+  }
+
+  function collapseCaretToEditorEnd(editor) {
+    if (!editor) return;
+    try {
+      editor.focus({ preventScroll: true });
+    } catch (_) {
+      try {
+        editor.focus();
+      } catch (__) {}
+    }
+    try {
+      const sel = window.getSelection();
+      if (!sel) return;
+      const range = document.createRange();
+      range.selectNodeContents(editor);
+      range.collapse(false);
+      sel.removeAllRanges();
+      sel.addRange(range);
+      document.dispatchEvent(new Event('selectionchange', { bubbles: true }));
+    } catch (_) {}
+  }
+
+  function repositionCaretAfterAtSign(editor) {
+    // 防止某些 Quill 版本在输入 '@' 后重绘新文本节点并把光标弹回索引 0，导致打出 'Mac@'
+    try {
+      if (typeof document.createTreeWalker !== 'function') return false;
+      const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);
+      let atText = null;
+      for (let txt = walker.nextNode(); txt; txt = walker.nextNode()) {
+        if (String(txt.textContent || '').replace(/[\u200b-\u200f\u2060\ufeff]/g, '').trim() === '@') {
+          atText = txt;
+        }
+      }
+      const sel = window.getSelection();
+      if (!atText || !sel) return false;
+      const idx = atText.textContent.indexOf('@');
+      if (idx < 0) return false;
+      const range = document.createRange();
+      range.setStart(atText, idx + 1);
+      range.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(range);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function findQuillInstanceSafe(inputEl) {
+    const isQuillLike = (obj) =>
+      Boolean(
+        obj &&
+          typeof obj === 'object' &&
+          typeof obj.insertText === 'function' &&
+          typeof obj.setSelection === 'function' &&
+          typeof obj.getLength === 'function'
+      );
+    const candidates = [inputEl, inputEl?.parentElement, inputEl?.closest?.('rich-textarea')].filter(Boolean);
+    for (const el of candidates) {
+      if (isQuillLike(el.__quill)) return el.__quill;
+      if (isQuillLike(el.quill)) return el.quill;
+      try {
+        if (window.Quill && typeof window.Quill.find === 'function') {
+          const found = window.Quill.find(el);
+          if (isQuillLike(found)) return found;
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  function waitForDomPredicate(predicateFn, timeoutMs = 3500) {
+    return new Promise((resolve) => {
+      try {
+        const immediate = predicateFn();
+        if (immediate) {
+          resolve(immediate);
+          return;
+        }
+      } catch (_) {}
+
+      let done = false;
+      let timer = null;
+      let observer = null;
+      const finish = (val) => {
+        if (done) return;
+        done = true;
+        if (timer) clearTimeout(timer);
+        if (observer) {
+          try {
+            observer.disconnect();
+          } catch (_) {}
+        }
+        resolve(val);
+      };
+
+      const check = () => {
+        try {
+          const res = predicateFn();
+          if (res) finish(res);
+        } catch (_) {}
+      };
+
+      if (typeof MutationObserver === 'function' && document.body) {
+        observer = new MutationObserver(check);
+        observer.observe(document.body, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          attributeFilter: ['class', 'style', 'aria-disabled', 'data-at-mention-chip', 'data-item-key'],
+        });
+      }
+      const poll = () => {
+        if (done) return;
+        check();
+        if (!done) window.setTimeout(poll, 90);
+      };
+      window.setTimeout(poll, 90);
+      timer = window.setTimeout(() => finish(null), Math.max(200, timeoutMs));
+    });
+  }
+
   function appendMultilineBodyAfterChip(editor, bodyText) {
     const clean = String(bodyText || '');
     if (!clean) return;
@@ -805,13 +953,35 @@
       editor.dispatchEvent(new Event('input', { bubbles: true }));
       return;
     }
+    // 点击 .cdk-overlay-container 菜单项后焦点可能短暂丢失，必须先把焦点与光标重置回芯片末尾
+    collapseCaretToEditorEnd(editor);
     const normalized = clean.replace(/\r\n/g, '\n');
     const lines = normalized.split('\n');
     const firstLine = lines.shift() || '';
+    const beforeLen = (editor.textContent || '').length;
     if (firstLine) {
-      document.execCommand('insertText', false, ` ${firstLine}`);
+      let inserted = false;
+      try {
+        inserted = Boolean(document.execCommand('insertText', false, ` ${firstLine}`));
+      } catch (_) {}
+      if (!inserted || (editor.textContent || '').length <= beforeLen) {
+        const quill = findQuillInstanceSafe(editor);
+        if (quill) {
+          try {
+            const qLen = Math.max(0, quill.getLength() - 1);
+            quill.insertText(qLen, ` ${firstLine}`, 'user');
+            inserted = true;
+          } catch (_) {}
+        }
+      }
+      if (!inserted || (editor.textContent || '').length <= beforeLen) {
+        const lastP = editor.querySelector('p:last-of-type') || editor;
+        lastP.appendChild(document.createTextNode(` ${firstLine}`));
+      }
     } else {
-      document.execCommand('insertText', false, ' ');
+      try {
+        document.execCommand('insertText', false, ' ');
+      } catch (_) {}
     }
     for (const line of lines) {
       const pNode = document.createElement('p');
@@ -822,7 +992,54 @@
       }
       editor.appendChild(pNode);
     }
+    editor.classList.remove('ql-blank');
     editor.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+
+  function findBestMentionMenuItem(agentName) {
+    const norm = (s) => String(s || '').trim().replace(/\s+/g, ' ').toLowerCase();
+    const targetNorm = norm(agentName);
+    const matchRe = new RegExp(`(^|\\s|@)${escapeRegExp(agentName)}($|\\s)`, 'i');
+    const items = [...document.querySelectorAll(MENTION_MENU_SELECTOR)].filter((el) => {
+      if (el.closest('#gemini-aa-root') || !isElementVisible(el) || el.disabled || el.getAttribute('aria-disabled') === 'true') {
+        return false;
+      }
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    });
+    if (!items.length) return null;
+
+    const meta = items.map((el) => {
+      const titleEl = el.querySelector('.at-mentions-v2-item-title');
+      const rawText = (el.innerText || el.textContent || '').trim();
+      const title = (titleEl ? titleEl.innerText || titleEl.textContent : rawText.split('\n')[0] || '').trim();
+      const itemKey = (el.getAttribute('data-item-key') || '').toLowerCase();
+      const active = el.classList.contains('at-mentions-v2-item--active');
+      const isCustom = CUSTOM_MCP_KEY_RE.test(itemKey) || itemKey.includes('custom_mcp');
+      return { el, rawText, normTitle: norm(title), itemKey, active, isCustom };
+    });
+
+    // 1) custom_mcp 精确同名优先（防止误点 Google Maps 等内置扩展）
+    let targetItem = meta.find((m) => m.isCustom && m.normTitle === targetNorm);
+    // 2) custom_mcp 前缀/包含匹配
+    if (!targetItem) {
+      targetItem = meta.find((m) => m.isCustom && (m.normTitle.startsWith(targetNorm) || m.normTitle.includes(targetNorm)));
+    }
+    // 3) 无 data-item-key 标记时精确同名
+    if (!targetItem) {
+      targetItem = meta.find((m) => m.normTitle === targetNorm);
+    }
+    // 4) 当前高亮项匹配
+    if (!targetItem) {
+      targetItem = meta.find((m) => m.active && (m.normTitle.startsWith(targetNorm) || m.normTitle.includes(targetNorm)));
+    }
+    // 5) 宽松兜底匹配
+    if (!targetItem) {
+      targetItem = meta.find(
+        (m) => matchRe.test(m.rawText) || m.normTitle.startsWith(targetNorm) || m.normTitle.includes(targetNorm)
+      );
+    }
+    return targetItem ? targetItem.el : null;
   }
 
   async function tryAttachMentionChipInEditor(editor, rawAgentName, bodyText) {
@@ -832,67 +1049,100 @@
       setEditorText(editor, bodyText ? `@${agentName} ${bodyText}` : `@${agentName} `);
       return false;
     }
-    try {
+
+    const typeMentionTrigger = async () => {
       editor.focus();
-      document.execCommand('selectAll', false, null);
-      document.execCommand('delete', false, null);
-      await new Promise((r) => window.setTimeout(r, 60));
-      for (const ch of `@${agentName}`) {
-        const keyOpts =
-          ch === '@'
-            ? { key: '@', code: 'Digit2', shiftKey: true, bubbles: true }
-            : { key: ch, bubbles: true };
-        editor.dispatchEvent(new KeyboardEvent('keydown', keyOpts));
-        document.execCommand('insertText', false, ch);
-        editor.dispatchEvent(new InputEvent('input', { bubbles: true, data: ch, inputType: 'insertText' }));
-        editor.dispatchEvent(new KeyboardEvent('keyup', keyOpts));
-        await new Promise((r) => window.setTimeout(r, 45));
+      clearEditor(editor);
+      await new Promise((r) => window.setTimeout(r, 70));
+      collapseCaretToEditorEnd(editor);
+
+      // 先输入 '@' 并等待 Quill 稳定，再把光标精准锚定到 '@' 之后（避免产出 'Mac@'）
+      // execCommand('insertText') 本身会触发原生 input 事件，不再重复派发合成 InputEvent 干扰 Quill
+      let atOk = false;
+      try {
+        atOk = Boolean(document.execCommand('insertText', false, '@'));
+      } catch (_) {}
+      if (!atOk || !getEditorRawText(editor).includes('@')) {
+        const quill = findQuillInstanceSafe(editor);
+        if (quill) {
+          try {
+            quill.setSelection(0, 0, 'user');
+            quill.insertText(0, '@', 'user');
+            quill.setSelection(1, 0, 'user');
+            atOk = true;
+          } catch (_) {}
+        }
       }
-      const norm = (s) => String(s || '').trim().replace(/\s+/g, ' ').toLowerCase();
-      const targetNorm = norm(agentName);
-      const matchRe = new RegExp(`(^|\\s|@)${escapeRegExp(agentName)}($|\\s)`, 'i');
-      const menuSelector =
-        '.cdk-overlay-container button.at-mentions-v2-item[role="menuitem"], .cdk-overlay-container [role="menuitem"].at-mentions-v2-item, [role="option"], mat-option, .at-mention-item';
-      for (let i = 0; i < 16; i += 1) {
-        const items = [...document.querySelectorAll(menuSelector)].filter((el) => {
-          if (el.closest('#gemini-aa-root') || !isElementVisible(el) || el.disabled) return false;
-          const r = el.getBoundingClientRect();
-          return r.width > 0 && r.height > 0;
-        });
-        if (items.length) {
-          const meta = items.map((el) => {
-            const titleEl = el.querySelector('.at-mentions-v2-item-title');
-            const rawText = (el.innerText || '').trim();
-            const title = (titleEl ? titleEl.innerText : rawText.split('\n')[0] || '').trim();
-            const itemKey = (el.getAttribute('data-item-key') || '').toLowerCase();
-            const active = el.classList.contains('at-mentions-v2-item--active');
-            return { el, rawText, normTitle: norm(title), itemKey, active };
-          });
-          let targetItem = meta.find((m) => m.itemKey.includes('custom_mcp') && m.normTitle === targetNorm);
-          if (!targetItem) targetItem = meta.find((m) => m.normTitle === targetNorm);
-          if (!targetItem) {
-            targetItem = meta.find(
-              (m) => m.active && (m.normTitle.startsWith(targetNorm) || m.normTitle.includes(targetNorm))
-            );
-          }
-          if (!targetItem) {
-            targetItem = meta.find(
-              (m) => matchRe.test(m.rawText) || m.normTitle.startsWith(targetNorm) || m.normTitle.includes(targetNorm)
-            );
-          }
-          if (targetItem) {
-            targetItem.el.click();
-            await new Promise((r) => window.setTimeout(r, 160));
-            if (editor.querySelector('[data-at-mention-chip="true"]')) {
-              appendMultilineBodyAfterChip(editor, bodyText);
-              return true;
-            }
+      if (!atOk && !getEditorRawText(editor).includes('@')) {
+        setEditorText(editor, '@');
+      }
+      await new Promise((r) => window.setTimeout(r, 85));
+      repositionCaretAfterAtSign(editor);
+
+      // 逐字输入 MCP 名称，触发下拉菜单实时筛选
+      for (const ch of agentName) {
+        let chOk = false;
+        try {
+          chOk = Boolean(document.execCommand('insertText', false, ch));
+        } catch (_) {}
+        if (!chOk) {
+          const quill = findQuillInstanceSafe(editor);
+          if (quill) {
+            try {
+              const qLen = Math.max(0, quill.getLength() - 1);
+              quill.insertText(qLen, ch, 'user');
+              quill.setSelection(qLen + 1, 0, 'user');
+            } catch (_) {}
           }
         }
-        await new Promise((r) => window.setTimeout(r, 100));
+        await new Promise((r) => window.setTimeout(r, 50));
+      }
+    };
+
+    try {
+      for (let pass = 0; pass < 2; pass += 1) {
+        await typeMentionTrigger();
+        if (hasMentionChip(editor)) {
+          appendMultilineBodyAfterChip(editor, bodyText);
+          return true;
+        }
+        const menuItem = await waitForDomPredicate(
+          () => (hasMentionChip(editor) ? '__ALREADY_CHIP__' : findBestMentionMenuItem(agentName)),
+          pass === 0 ? 2200 : 2800
+        );
+        if (menuItem === '__ALREADY_CHIP__') {
+          appendMultilineBodyAfterChip(editor, bodyText);
+          return true;
+        }
+        if (menuItem) {
+          safeMenuClick(menuItem);
+          const chipReady = await waitForDomPredicate(() => (hasMentionChip(editor) ? true : null), 1600);
+          if (chipReady) {
+            await new Promise((r) => window.setTimeout(r, 60));
+            appendMultilineBodyAfterChip(editor, bodyText);
+            return true;
+          }
+          // 菜单仍开着时补一次 Enter 确认
+          editor.focus();
+          editor.dispatchEvent(
+            new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true })
+          );
+          const chipAfterEnter = await waitForDomPredicate(() => (hasMentionChip(editor) ? true : null), 800);
+          if (chipAfterEnter) {
+            await new Promise((r) => window.setTimeout(r, 60));
+            appendMultilineBodyAfterChip(editor, bodyText);
+            return true;
+          }
+        }
+        // 首轮未弹出菜单时，清一次并重试 1 轮
+        if (pass === 0) {
+          document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+          await new Promise((r) => window.setTimeout(r, 120));
+        }
       }
     } catch (_) {}
-    if (editor.querySelector('[data-at-mention-chip="true"]')) {
+
+    if (hasMentionChip(editor)) {
       appendMultilineBodyAfterChip(editor, bodyText);
       return true;
     }
