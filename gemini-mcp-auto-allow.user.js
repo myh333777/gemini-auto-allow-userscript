@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini MCP & Task Auto Always Allow (+ Prompt Queue & Multi-Tab)
 // @namespace    https://github.com/myh333777/gemini-auto-allow-userscript
-// @version      5.2.1
+// @version      5.2.2
 // @description  全能 Gemini 网页版增强助手：发送前自动识别补全 @MCP 芯片（默认 @Mac，支持自定义如 @mac3/@Win）；MCP 不可用/未附带 @MCP/工具调用数量上限自动补全续跑；多账号 5小时/周度额度监控（Free/Pro/Ultra 识别 + 限额熔断推荐切号）；// 快捷项目路径与提示词 JSON 导入导出；假小旗 24 小时静默与空任务过滤；纯推广弹窗自动 Esc 放行；S1+S2（vllm-sr/auto）精准代答；自动审批、消息排队与多标签总览。
 // @author       myh333777
 // @match        https://gemini.google.com/*
@@ -21,7 +21,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '5.2.1';
+  const SCRIPT_VERSION = '5.2.2';
 
   // 双注入防冲突护栏（避免与扩展或重复脚本同时运行造成双份浮窗与抢发）
   if (
@@ -114,7 +114,8 @@
     autoTaskModeOnNewChat: true, // 打开新对话时默认自动切换到「任务」模式
     quotaMonitorEnabled: true, // 右侧边栏显示当前账号 5小时/周度额度圆环进度条，点击查看全部账号
     mcpMentionName: 'Mac', // 目标 MCP 提及名（不含 @，默认 Mac；学生可手动改为自己的 MCP 名如 mac3 / Win / Local）
-    preSendAgentAutoAttach: true, // 发送消息忘加 @MCP 时自动识别并补全实体芯片（会话已挂过 MCP 时自动粘性补全）
+    preSendAgentAutoAttach: true, // 发送消息忘加 @MCP 时自动补全真实实体芯片
+    preSendMcpMode: 'always', // 'always' = 每次发送自动补全 @MCP；'smart' = 会话粘性 + S1 智能判断
     autoMacReconnect: true, // 即使关闭普通自动续跑，遇到 MCP 不可用/未附带 @MCP/断连/工具调用数量上限时仍自动补全 @MCP 续跑
     autoDismissAnnouncements: true, // 非交互纯推广/更新公告弹窗自动 Esc 关闭（绝不误关表单或审批框）
     projectPickerEnabled: true, // 输入 `//` 触发快捷项目/路径库选择器
@@ -796,6 +797,112 @@
     });
   }
 
+  function appendMultilineBodyAfterChip(editor, bodyText) {
+    const clean = String(bodyText || '');
+    if (!clean) return;
+    if (editor.tagName === 'TEXTAREA' || editor.tagName === 'INPUT') {
+      editor.value = `${editor.value} ${clean}`.trim();
+      editor.dispatchEvent(new Event('input', { bubbles: true }));
+      return;
+    }
+    const normalized = clean.replace(/\r\n/g, '\n');
+    const lines = normalized.split('\n');
+    const firstLine = lines.shift() || '';
+    if (firstLine) {
+      document.execCommand('insertText', false, ` ${firstLine}`);
+    } else {
+      document.execCommand('insertText', false, ' ');
+    }
+    for (const line of lines) {
+      const pNode = document.createElement('p');
+      if (line.length === 0) {
+        pNode.appendChild(document.createElement('br'));
+      } else {
+        pNode.textContent = line;
+      }
+      editor.appendChild(pNode);
+    }
+    editor.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+
+  async function tryAttachMentionChipInEditor(editor, rawAgentName, bodyText) {
+    if (!editor) return false;
+    const agentName = normalizeMcpName(rawAgentName);
+    if (editor.tagName === 'TEXTAREA' || editor.tagName === 'INPUT') {
+      setEditorText(editor, bodyText ? `@${agentName} ${bodyText}` : `@${agentName} `);
+      return false;
+    }
+    try {
+      editor.focus();
+      document.execCommand('selectAll', false, null);
+      document.execCommand('delete', false, null);
+      await new Promise((r) => window.setTimeout(r, 60));
+      for (const ch of `@${agentName}`) {
+        const keyOpts =
+          ch === '@'
+            ? { key: '@', code: 'Digit2', shiftKey: true, bubbles: true }
+            : { key: ch, bubbles: true };
+        editor.dispatchEvent(new KeyboardEvent('keydown', keyOpts));
+        document.execCommand('insertText', false, ch);
+        editor.dispatchEvent(new InputEvent('input', { bubbles: true, data: ch, inputType: 'insertText' }));
+        editor.dispatchEvent(new KeyboardEvent('keyup', keyOpts));
+        await new Promise((r) => window.setTimeout(r, 45));
+      }
+      const norm = (s) => String(s || '').trim().replace(/\s+/g, ' ').toLowerCase();
+      const targetNorm = norm(agentName);
+      const matchRe = new RegExp(`(^|\\s|@)${escapeRegExp(agentName)}($|\\s)`, 'i');
+      const menuSelector =
+        '.cdk-overlay-container button.at-mentions-v2-item[role="menuitem"], .cdk-overlay-container [role="menuitem"].at-mentions-v2-item, [role="option"], mat-option, .at-mention-item';
+      for (let i = 0; i < 16; i += 1) {
+        const items = [...document.querySelectorAll(menuSelector)].filter((el) => {
+          if (el.closest('#gemini-aa-root') || !isElementVisible(el) || el.disabled) return false;
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        });
+        if (items.length) {
+          const meta = items.map((el) => {
+            const titleEl = el.querySelector('.at-mentions-v2-item-title');
+            const rawText = (el.innerText || '').trim();
+            const title = (titleEl ? titleEl.innerText : rawText.split('\n')[0] || '').trim();
+            const itemKey = (el.getAttribute('data-item-key') || '').toLowerCase();
+            const active = el.classList.contains('at-mentions-v2-item--active');
+            return { el, rawText, normTitle: norm(title), itemKey, active };
+          });
+          let targetItem = meta.find((m) => m.itemKey.includes('custom_mcp') && m.normTitle === targetNorm);
+          if (!targetItem) targetItem = meta.find((m) => m.normTitle === targetNorm);
+          if (!targetItem) {
+            targetItem = meta.find(
+              (m) => m.active && (m.normTitle.startsWith(targetNorm) || m.normTitle.includes(targetNorm))
+            );
+          }
+          if (!targetItem) {
+            targetItem = meta.find(
+              (m) => matchRe.test(m.rawText) || m.normTitle.startsWith(targetNorm) || m.normTitle.includes(targetNorm)
+            );
+          }
+          if (targetItem) {
+            targetItem.el.click();
+            await new Promise((r) => window.setTimeout(r, 160));
+            if (editor.querySelector('[data-at-mention-chip="true"]')) {
+              appendMultilineBodyAfterChip(editor, bodyText);
+              return true;
+            }
+          }
+        }
+        await new Promise((r) => window.setTimeout(r, 100));
+      }
+    } catch (_) {}
+    if (editor.querySelector('[data-at-mention-chip="true"]')) {
+      appendMultilineBodyAfterChip(editor, bodyText);
+      return true;
+    }
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+    document.dispatchEvent(new KeyboardEvent('keyup', { key: 'Escape', code: 'Escape', bubbles: true }));
+    const fallbackText = bodyText ? `@${agentName} ${bodyText}` : `@${agentName} `;
+    setEditorText(editor, fallbackText);
+    return false;
+  }
+
   function getSendButton() {
     const SIDENAV_ANCESTOR =
       'bard-sidenav, side-navigation-content, conversations-list, gem-nav-list-item, [data-test-id="conversation"]';
@@ -1123,7 +1230,6 @@
     isScriptSubmitting = true;
     lastDispatchAt = Date.now();
     lastDispatchUserQueryCount = getUserQueryCount();
-    setEditorText(editor, text);
 
     let attempts = 0;
     const maxAttempts = 6;
@@ -1148,7 +1254,10 @@
         return;
       }
       // 如果输入框已经被清空或者已经进入生成态，说明已经成功提交
-      if (getEditorRawText(currentEditor).length === 0 || isGenerating()) {
+      if (
+        (getEditorRawText(currentEditor).length === 0 && !currentEditor.querySelector('[data-at-mention-chip="true"]')) ||
+        isGenerating()
+      ) {
         finish(true);
         return;
       }
@@ -1171,7 +1280,9 @@
 
       window.setTimeout(() => {
         const afterEditor = getEditor();
-        const cleared = !afterEditor || getEditorRawText(afterEditor).length === 0;
+        const cleared =
+          !afterEditor ||
+          (getEditorRawText(afterEditor).length === 0 && !afterEditor.querySelector('[data-at-mention-chip="true"]'));
         const started = isGenerating() || getUserQueryCount() > lastDispatchUserQueryCount;
         if (cleared || started) {
           finish(true);
@@ -1183,12 +1294,20 @@
       }, 360);
     };
 
-    const mentionToken = extractMentionTokenPrefix(text);
-    if (mentionToken && editor.querySelector && !editor.querySelector('[data-at-mention-chip="true"]')) {
-      tryClickMentionDropdownOption(editor, mentionToken, 650).then(() => {
-        window.setTimeout(trySubmit, 90);
-      });
+    const mentionMatch = String(text || '').match(/^\s*@([^\s,，:：]+)(?:[\s,，:：]+([\s\S]*))?$/);
+    if (mentionMatch) {
+      const targetAgent = mentionMatch[1];
+      const bodyText = (mentionMatch[2] || '').trim();
+      tryAttachMentionChipInEditor(editor, targetAgent, bodyText)
+        .then(() => {
+          window.setTimeout(trySubmit, 100);
+        })
+        .catch(() => {
+          setEditorText(editor, text);
+          window.setTimeout(trySubmit, 120);
+        });
     } else {
+      setEditorText(editor, text);
       window.setTimeout(trySubmit, 120);
     }
     return true;
@@ -1538,7 +1657,9 @@
     if (!editor || editor.querySelector('[data-at-mention-chip="true"]')) return false;
     const trimmed = String(text || '').trim();
     if (!trimmed || /^@/.test(trimmed)) return false;
-    // 若本会话已经挂过 MCP 芯片，哪怕简短指令（如“继续”“再跑一遍”）也直接粘性补全
+    // 「每次都加」模式：只要没带 @ 芯片就直接触发补全（零延迟、不依赖 S1）
+    if (settings.preSendMcpMode !== 'smart') return true;
+    // 「智能判断」模式：若本会话已经挂过 MCP 芯片，直接粘性补全
     if (didRecentUserQueriesHaveMcpChip(6)) return true;
     if (trimmed.length < 4) return false;
     if (/^(?:好|好的|收到|谢谢|确认|取消|ok|yes|no|\d+)$/i.test(trimmed)) return false;
@@ -1574,8 +1695,8 @@
   function queryPreSendAgentChoice(userText, recentContext) {
     return new Promise((resolve) => {
       const token = getMcpMentionToken();
-      // 会话已挂过 MCP 芯片时直接粘性补全，零延迟不烧 API
-      if (didRecentUserQueriesHaveMcpChip(6)) {
+      // 「每次都加」模式或会话已挂过 MCP 芯片时直接补全，零延迟不烧 API
+      if (settings.preSendMcpMode !== 'smart' || didRecentUserQueriesHaveMcpChip(6)) {
         resolve({ ok: true, attach: true, sticky: true, token });
         return;
       }
@@ -5279,6 +5400,7 @@
     // 仅展示 5 个核心日常开关，保持干净克制
     const coreToggles = [
       { label: '自动审批权限', key: 'autoApprove' },
+      { label: '发送前自动补全 @MCP', key: 'preSendAgentAutoAttach' },
       { label: '自动续跑 + vLLM 智能回复', key: 'autoContinue' },
       { label: '回车消息排队', key: 'queueEnabled' },
       { label: '新对话默认「任务」模式', key: 'autoTaskModeOnNewChat' },
@@ -5320,7 +5442,20 @@
         mcpNameInput.blur();
       }
     });
-    mcpRow.append(mcpLbl, mcpNameInput);
+    const mcpModeBtn = document.createElement('button');
+    mcpModeBtn.type = 'button';
+    mcpModeBtn.className = `gaa-icon-btn ${settings.preSendMcpMode !== 'smart' ? 'merged-on' : ''}`;
+    mcpModeBtn.textContent = settings.preSendMcpMode === 'smart' ? '智能判断' : '每次都加';
+    mcpModeBtn.title = '点击切换：每次发送都自动补全 @MCP / 仅智能判断需要时补全';
+    mcpModeBtn.addEventListener('click', () => {
+      settings.preSendMcpMode = settings.preSendMcpMode === 'smart' ? 'always' : 'smart';
+      saveSettings();
+      renderPopover();
+    });
+    const mcpRight = document.createElement('span');
+    mcpRight.style.cssText = 'display:inline-flex;align-items:center;gap:4px;';
+    mcpRight.append(mcpNameInput, mcpModeBtn);
+    mcpRow.append(mcpLbl, mcpRight);
     popoverEl.appendChild(mcpRow);
 
     // 极简一行 vLLM Key 状态 + 独立「替换 Key」按钮
@@ -5411,7 +5546,6 @@
     advDetails.appendChild(advSum);
 
     const advToggles = [
-      { label: '发送前忘加 @MCP 自动补全', key: 'preSendAgentAutoAttach' },
       { label: 'MCP异常/未挂载/工具上限自动补全', key: 'autoMacReconnect' },
       { label: '无“始终允许”时回退“允许”', key: 'fallbackToChatOrOnce' },
       { label: `监测侧边栏小旗${autoOpenedCount > 0 ? `(${autoOpenedCount})` : ''}`, key: 'sidebarFlagWatch' },
