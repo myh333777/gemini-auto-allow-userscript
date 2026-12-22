@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Gemini MCP & Task Auto Always Allow (+ Prompt Queue & Multi-Tab)
 // @namespace    https://github.com/myh333777/gemini-auto-allow-userscript
-// @version      5.1.0
-// @description  全能 Gemini 网页版增强助手：多账号 5小时/周度额度监控（Free/Pro/Ultra 精准识别 + 限额自动熔断推荐切号 + 一键新开对话）；// 快捷提示词与项目路径面板（多行/行中/IME/粘贴高容错触发）；自定义提示词一键恢复默认；假小旗 24 小时持久静默与空任务过滤；纯推广弹窗自动 Esc 放行；可配置 {{mcp}} 芯片加固；S1+S2（vllm-sr/auto）精准代答；自动放行权限审批；新对话默认切「任务」模式；回车消息排队与多标签总览。
+// @version      5.2.0
+// @description  全能 Gemini 网页版增强助手：发送前自动识别补全 @MCP 芯片（默认 @Mac，支持自定义如 @mac3/@Win）；MCP 不可用/未附带 @MCP/工具调用数量上限自动补全续跑；多账号 5小时/周度额度监控（Free/Pro/Ultra 识别 + 限额熔断推荐切号）；// 快捷项目路径与提示词 JSON 导入导出；假小旗 24 小时静默与空任务过滤；纯推广弹窗自动 Esc 放行；S1+S2（vllm-sr/auto）精准代答；自动审批、消息排队与多标签总览。
 // @author       myh333777
 // @match        https://gemini.google.com/*
 // @homepageURL  https://github.com/myh333777/gemini-auto-allow-userscript
@@ -21,7 +21,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '5.1.0';
+  const SCRIPT_VERSION = '5.2.0';
 
   // 双注入防冲突护栏（避免与扩展或重复脚本同时运行造成双份浮窗与抢发）
   if (
@@ -113,7 +113,9 @@
     promptMenuEnabled: true, // 空输入框点击唤出自定义提示词快捷菜单
     autoTaskModeOnNewChat: true, // 打开新对话时默认自动切换到「任务」模式
     quotaMonitorEnabled: true, // 右侧边栏显示当前账号 5小时/周度额度圆环进度条，点击查看全部账号
-    mcpMentionName: 'Mac', // 提示词模板中 {{mcp}} 替换的目标 MCP 提及名（不含 @，如 Mac / mac3 / Local）
+    mcpMentionName: 'Mac', // 目标 MCP 提及名（不含 @，默认 Mac；学生可手动改为自己的 MCP 名如 mac3 / Win / Local）
+    preSendAgentAutoAttach: true, // 发送消息忘加 @MCP 时自动识别并补全实体芯片（会话已挂过 MCP 时自动粘性补全）
+    autoMacReconnect: true, // 即使关闭普通自动续跑，遇到 MCP 不可用/未附带 @MCP/断连/工具调用数量上限时仍自动补全 @MCP 续跑
     autoDismissAnnouncements: true, // 非交互纯推广/更新公告弹窗自动 Esc 关闭（绝不误关表单或审批框）
     projectPickerEnabled: true, // 输入 `//` 触发快捷项目/路径库选择器
     projectInsertPrefix: '项目路径:', // 选中项目路径时自动附加的前缀（可清空为纯路径）
@@ -1514,6 +1516,195 @@
     return true;
   }
 
+  let preSendChecking = false;
+
+  function didRecentUserQueriesHaveMcpChip(limit = 6) {
+    const queries = [...document.querySelectorAll('user-query, [data-test-id="user-query"]')];
+    if (queries.length === 0) return false;
+    const slice = queries.slice(-Math.max(1, limit));
+    for (const q of slice) {
+      if (q.querySelector('[data-at-mention-chip="true"]')) return true;
+      const t = normalizeText(q);
+      const token = getMcpMentionToken();
+      if (t && (t.includes(token) || /^@Mac(?:\s|$)/i.test(t))) return true;
+    }
+    return false;
+  }
+
+  function shouldCheckPreSendAgent(editor, text) {
+    if (document.documentElement?.dataset?.gaManaged) return false;
+    if (!settings.preSendAgentAutoAttach) return false;
+    if (isScriptSubmitting || preSendChecking) return false;
+    if (!editor || editor.querySelector('[data-at-mention-chip="true"]')) return false;
+    const trimmed = String(text || '').trim();
+    if (!trimmed || /^@/.test(trimmed)) return false;
+    // 若本会话已经挂过 MCP 芯片，哪怕简短指令（如“继续”“再跑一遍”）也直接粘性补全
+    if (didRecentUserQueriesHaveMcpChip(6)) return true;
+    if (trimmed.length < 4) return false;
+    if (/^(?:好|好的|收到|谢谢|确认|取消|ok|yes|no|\d+)$/i.test(trimmed)) return false;
+    if (
+      !settings.decisionEnabled ||
+      !(settings.decisionApiKey || '').trim() ||
+      Date.now() < decisionBackoffUntil ||
+      !resolveSystemOneUrl(settings.decisionApiUrl)
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  function buildPreSendRecentContext() {
+    const token = getMcpMentionToken();
+    const parts = [];
+    parts.push(
+      `[前序对话是否挂过 ${token}]: ${didRecentUserQueriesHaveMcpChip(6) ? '是' : '否'}（紧邻上一条：${didLastUserQueryHaveMacChip() ? '是' : '否'}）`
+    );
+    const recentUser = getRecentUserContext(600);
+    if (recentUser) parts.push(`[最近用户消息]\n${recentUser}`);
+    const responses = [...document.querySelectorAll('model-response, [data-test-id="model-response"]')];
+    if (responses.length > 0) {
+      const last = responses[responses.length - 1];
+      const contentEl = last.querySelector('message-content') || last.querySelector('.markdown') || last;
+      const lastText = normalizeText(contentEl).slice(-800);
+      if (lastText) parts.push(`[AI 最近回复末尾]\n${lastText}`);
+    }
+    return parts.join('\n\n');
+  }
+
+  function queryPreSendAgentChoice(userText, recentContext) {
+    return new Promise((resolve) => {
+      const token = getMcpMentionToken();
+      // 会话已挂过 MCP 芯片时直接粘性补全，零延迟不烧 API
+      if (didRecentUserQueriesHaveMcpChip(6)) {
+        resolve({ ok: true, attach: true, sticky: true, token });
+        return;
+      }
+      const url = resolveSystemOneUrl(settings.decisionApiUrl);
+      if (
+        !settings.decisionEnabled ||
+        !settings.preSendAgentAutoAttach ||
+        !url ||
+        typeof GM_xmlhttpRequest !== 'function'
+      ) {
+        resolve({ ok: false, kind: 'disabled' });
+        return;
+      }
+      const headers = { 'Content-Type': 'application/json' };
+      const key = (settings.decisionApiKey || '').trim();
+      if (key) headers.Authorization = `Bearer ${key}`;
+
+      const stateParts = [];
+      if (recentContext) stateParts.push(String(recentContext).slice(-1600));
+      stateParts.push(`[用户即将发送的新消息]\n${String(userText || '').slice(-1000)}`);
+
+      try {
+        GM_xmlhttpRequest({
+          method: 'POST',
+          url,
+          headers,
+          timeout: 2800,
+          data: JSON.stringify({
+            model: (settings.decisionModel || DEFAULT_S1_MODEL).trim(),
+            state: stateParts.join('\n\n'),
+            questions: {
+              select_agent: {
+                type: 'choice',
+                instructions: `判断用户即将发送的消息是否需要自动补全 ${token} 挂载本机 MCP 工具。若涉及读写本机文件/目录/代码/脚本/终端命令、或 AI 上一轮提示需带 ${token}/本地工具、或前序对话已挂过 ${token}，请选择 attach_mcp；仅在纯知识问答或闲聊无需本地工具时选 none。`,
+                criteria: {
+                  none: '不需要调用本机 MCP 工具（纯知识问答、概念解释、文本翻译/润色、常规闲聊）',
+                  attach_mcp: `${token}：需要访问本机文件、项目代码、日志、终端命令、或延续已挂载本地 MCP 的任务`,
+                },
+              },
+            },
+          }),
+          onload: (res) => {
+            if (res.status >= 200 && res.status < 300) {
+              try {
+                const parsed = JSON.parse(res.responseText);
+                const ans = parsed?.answers?.select_agent;
+                if (ans && typeof ans.choice === 'string') {
+                  const probs = ans.probabilities && typeof ans.probabilities === 'object' ? ans.probabilities : {};
+                  const prob =
+                    typeof probs[ans.choice] === 'number'
+                      ? probs[ans.choice]
+                      : typeof ans.confidence === 'number'
+                        ? ans.confidence
+                        : 0;
+                  resolve({ ok: true, attach: ans.choice === 'attach_mcp' && prob >= 0.45, prob, token });
+                  return;
+                }
+              } catch (_) {}
+            }
+            resolve({ ok: false, kind: 'parse' });
+          },
+          onerror: () => resolve({ ok: false, kind: 'network' }),
+          ontimeout: () => resolve({ ok: false, kind: 'timeout' }),
+        });
+      } catch (_) {
+        resolve({ ok: false, kind: 'network' });
+      }
+    });
+  }
+
+  async function handlePreSendAgentAndSubmit(editor, text) {
+    preSendChecking = true;
+    const token = getMcpMentionToken();
+    lastDecisionStatus = `🔍 识别是否需补全 ${token}…`;
+    markInjected();
+    let res = null;
+    try {
+      res = await queryPreSendAgentChoice(text, buildPreSendRecentContext());
+    } catch (_) {
+      res = { ok: false, kind: 'error' };
+    } finally {
+      preSendChecking = false;
+    }
+
+    const currentEditor = getEditor() || editor;
+    const finalText = res && res.ok && res.attach ? `${token} ${text}` : text;
+
+    if (shouldInterceptForQueue(false)) {
+      if (currentEditor) clearEditor(currentEditor);
+      enqueuePrompt(finalText);
+      return;
+    }
+
+    if (res && res.ok && res.attach) {
+      lastDecisionStatus = `✨ 已自动补全 ${token}`;
+      markInjected();
+    } else {
+      lastDecisionStatus = res && res.ok ? `💬 无需补全 ${token}` : `⚠️ ${token}识别跳过→直发`;
+      markInjected();
+    }
+
+    if (currentEditor) clearEditor(currentEditor);
+    fillAndSubmitPrompt(finalText);
+  }
+
+  function tryHandlePreSendSubmit(event, forceQueue) {
+    if (interceptEditorSubmit(event, forceQueue)) {
+      return true;
+    }
+    if (forceQueue) {
+      return false;
+    }
+    const editor = getEditor();
+    if (!editor) {
+      return false;
+    }
+    const text = getEditorRawText(editor);
+    if (!shouldCheckPreSendAgent(editor, text)) {
+      return false;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    if (typeof event.stopImmediatePropagation === 'function') {
+      event.stopImmediatePropagation();
+    }
+    handlePreSendAgentAndSubmit(editor, text);
+    return true;
+  }
+
   function setupQueueInputInterception() {
     // 捕获阶段拦截回车
     document.addEventListener(
@@ -1543,7 +1734,7 @@
         // Alt+Enter：无论空闲与否强制入队
         const forceQueue = Boolean(e.altKey && !e.shiftKey && !e.ctrlKey && !e.metaKey);
         if (forceQueue || (!e.ctrlKey && !e.metaKey && !e.altKey)) {
-          interceptEditorSubmit(e, forceQueue);
+          tryHandlePreSendSubmit(e, forceQueue);
         }
       },
       true
@@ -1561,7 +1752,7 @@
           return;
         }
         if (e.target === sendBtn || sendBtn.contains(e.target)) {
-          interceptEditorSubmit(e, false);
+          tryHandlePreSendSubmit(e, false);
         }
       },
       true
@@ -2077,8 +2268,10 @@
     if (!reply) {
       return { action: 'done', reply: '', reason: '空回复' };
     }
-    if (/^@Mac(?:\s|$)/i.test(reply)) {
-      return { action: 'reply_with_mac', reply, reason: '需挂载@Mac' };
+    const curToken = getMcpMentionToken();
+    const curTokenRe = new RegExp(`^(?:${escapeRegExp(curToken)}|@Mac)(?:\\s|$)`, 'i');
+    if (curTokenRe.test(reply)) {
+      return { action: 'reply_with_mac', reply, reason: `需挂载${curToken}` };
     }
     return { action: 'reply', reply, reason: '继续推进' };
   }
@@ -2113,11 +2306,11 @@
               '四个 action 的判定规则：\n' +
               '1) "done"：AI 已完整完成任务、给出最终报告/总结/版本更新说明、普通问答/闲聊，或已将后台任务交由本地守护进程接管等待回调，无需再发回复。\n' +
               '2) "need_human"：AI 要求用户做无明显默认项的多选拍板、显式标明【等待人工选择】、索要个人私密信息/账号/凭据/未提供路径，或涉及删除/外发邮件消息/付费等高风险不可逆操作。\n' +
-              '3) "reply_with_mac"：只要从语义上看，AI 因为当前窗口没有挂载/没有触发/断开了 ' +
-              getMcpMentionToken() +
-              '、访问不到本机文件/数据库/脚本或缺少本地 MCP 权限而受阻（无论 AI 具体如何措辞），或者 AI 明确让你回复 @MCP 来启动本机操作，就选此项！reply 必须严格以 "' +
-              getMcpMentionToken() +
-              ' " 开头（脚本会自动生成真实挂载芯片），紧接着下达要在本地直接执行的下一步具体指令，绝不建议用户手动开新窗口或自己去终端跑命令。\n' +
+              '3) "reply_with_mac"：只要从语义上看，AI 遇到以下任一情况，必须选此项：' +
+              '(a) 当前窗口没有挂载/没有附带/未触发/断开了 ' + getMcpMentionToken() + '，或提示 MCP 不让用/无权限/访问不到本机文件、目录、数据库、脚本；' +
+              '(b) AI 明确让你回复 @MCP 来启动本机操作；' +
+              '(c) 本轮工具调用数量/次数/步数达到上限而停下需要继续推进（且上下文涉及本机任务）。' +
+              'reply 必须严格以 "' + getMcpMentionToken() + ' " 开头（脚本会自动生成真实挂载芯片），紧接着下达要在本地直接执行的下一步具体指令，绝不建议用户手动开新窗口或自己去终端跑命令。\n' +
               '4) "reply"：AI 在阶段性汇报后询问是否继续下一步、确认低风险默认参数/推荐方案，或需要一句明确推进指令即可继续往下跑（且无需新挂载 ' +
               getMcpMentionToken() +
               '）。reply 禁止只写空泛的“继续”二字，写 1-2 句具体明确的下一步指令（不超过 140 字，与对话语言一致）。',
@@ -2188,14 +2381,29 @@
     return '⚠️ 不可达→回退正则';
   }
 
+  function matchesMcpProblemTail(tail) {
+    const t = String(tail || '');
+    if (!t) return false;
+    return /没有(?:挂载|附带|触发|连接|检测到).{0,16}(?:@|MCP|Mac|本地工具)|未(?:附带|挂载|连接|开启).{0,16}(?:@|MCP|Mac)|(?:MCP|Mac).{0,16}(?:不可用|不让用|断开|断连|失败|未授权|无权限|被拒绝)|访问不到.{0,12}(?:本机|本地)|请(?:在消息中|重新)?(?:附带|加上|输入|回复).{0,10}@/i.test(
+      t
+    );
+  }
+
+  function matchesToolCallLimitTail(tail) {
+    const t = String(tail || '');
+    if (!t) return false;
+    return /(?:工具调用|步骤|轮次|调用次数|tool\s*calls?|steps?).{0,18}(?:达到上限|已达上限|上限|limit|maximum|exceeded)|reached\s+the\s+maximum\s+number\s+of\s+(?:tool\s*calls?|steps?)/i.test(
+      t
+    );
+  }
+
   function checkAutoContinue() {
     // 队列里有待发消息时，优先发队列，不插队回复“继续”
     if (
-      !settings.autoContinue ||
+      (!settings.autoContinue && !settings.autoMacReconnect) ||
       queue.length > 0 ||
       isScriptSubmitting ||
-      isUserEditingInput() ||
-      consecutiveContinues >= MAX_CONSECUTIVE_CONTINUES
+      isUserEditingInput()
     ) {
       if (pendingContinueTimer) {
         clearTimeout(pendingContinueTimer);
@@ -2254,6 +2462,20 @@
       return;
     }
 
+    const isMcpProblem = matchesMcpProblemTail(info.tail);
+    const isToolLimit = matchesToolCallLimitTail(info.tail);
+    const reconnectOnlyMode = !settings.autoContinue;
+    if (reconnectOnlyMode && !isMcpProblem && !isToolLimit) {
+      return;
+    }
+    if (!isToolLimit && !isMcpProblem && consecutiveContinues >= MAX_CONSECUTIVE_CONTINUES) {
+      if (pendingContinueTimer) {
+        clearTimeout(pendingContinueTimer);
+        pendingContinueTimer = null;
+      }
+      return;
+    }
+
     const canUseDecision =
       settings.decisionEnabled &&
       Boolean(resolveSystemOneUrl(settings.decisionApiUrl)) &&
@@ -2262,9 +2484,11 @@
     const canUseS2Direct =
       canUseDecision && settings.s2AutoReplyEnabled && Boolean(resolveSystemTwoUrl(settings.decisionApiUrl));
 
-    // 未启用 Decision 或处于熔断期时：若出现任务模式结构化多选卡片，不盲目用正则回复“继续”
+    // 未启用 Decision 或处于熔断期时：命中 MCP 异常或工具调用数量上限时允许补全 @MCP 续跑
     if (!canUseDecision) {
-      if (!settings.allowRegexBlindContinue) {
+      if (settings.autoMacReconnect && (isMcpProblem || isToolLimit)) {
+        // 允许进入定时兜底补全
+      } else if (!settings.allowRegexBlindContinue) {
         return;
       }
       if (info.hasStructuredQuestionCard) {
@@ -2307,7 +2531,7 @@
     const executeContinue = async () => {
       pendingContinueTimer = null;
       if (
-        !settings.autoContinue ||
+        (!settings.autoContinue && !settings.autoMacReconnect) ||
         queue.length > 0 ||
         isScriptSubmitting ||
         isUserEditingInput() ||
@@ -2330,7 +2554,7 @@
         decisionInFlightKey = '';
 
         if (
-          !settings.autoContinue ||
+          (!settings.autoContinue && !settings.autoMacReconnect) ||
           queue.length > 0 ||
           isScriptSubmitting ||
           isUserEditingInput() ||
@@ -2347,30 +2571,33 @@
         if (s2Res && s2Res.ok) {
           maybeShowTrialKeyHint();
           const reasonTag = s2Res.reason ? `(${s2Res.reason})` : '';
-          if (s2Res.action === 'reply_with_mac') {
-            if (consecutiveMacReconnects >= MAX_CONSECUTIVE_MAC_RECONNECTS) {
+          if (s2Res.action === 'reply_with_mac' || ((isMcpProblem || isToolLimit) && s2Res.action === 'reply')) {
+            const mcpToken = getMcpMentionToken();
+            if (isMcpProblem && !isToolLimit && consecutiveMacReconnects >= MAX_CONSECUTIVE_MAC_RECONNECTS) {
               lastHandledResponseKey = info.key;
               needsHumanChoice = true;
-              lastDecisionStatus = '⚠️ @Mac 重连2次仍受阻→待人工';
+              lastDecisionStatus = `⚠️ ${mcpToken} 重连2次仍受阻→待人工`;
               markInjected();
               return;
             }
-            consecutiveMacReconnects += 1;
-            const mcpToken = getMcpMentionToken();
+            if (!isToolLimit) consecutiveMacReconnects += 1;
             const macReply = s2Res.reply
               ? /^@[^\s,，:：]+(?:\s|$)/.test(s2Res.reply)
                 ? resolveMcpPlaceholders(s2Res.reply)
                 : `${mcpToken} ${s2Res.reply}`
               : resolveMcpPlaceholders(MAC_RECONNECT_REPLY_TEXT);
+            const tag = isToolLimit
+              ? `工具上限+${mcpToken}`
+              : `S2+${mcpToken}(${consecutiveMacReconnects}/${MAX_CONSECUTIVE_MAC_RECONNECTS})`;
             if (settings.s2SendMode === 'queue') {
               lastHandledResponseKey = info.key;
               needsHumanChoice = true;
               queuePaused = true;
               enqueuePrompt(macReply, false);
-              lastDecisionStatus = `S2:@Mac草稿已入队${reasonTag}`;
+              lastDecisionStatus = `S2:${mcpToken}草稿已入队${reasonTag}`;
               markInjected();
             } else {
-              doSendReply(macReply, `S2+@Mac(${consecutiveMacReconnects}/${MAX_CONSECUTIVE_MAC_RECONNECTS})`);
+              doSendReply(macReply, tag);
             }
             return;
           }
@@ -2403,7 +2630,20 @@
           return;
         }
 
-        // S2 请求失败时回退到 S1 / 兜底提示
+        // S2 请求失败时：若明确命中 MCP 异常或工具调用数量上限，直接兜底补全 @MCP 继续
+        if (settings.autoMacReconnect && (isMcpProblem || isToolLimit)) {
+          const mcpToken = getMcpMentionToken();
+          if (!isToolLimit && consecutiveMacReconnects >= MAX_CONSECUTIVE_MAC_RECONNECTS) {
+            lastHandledResponseKey = info.key;
+            needsHumanChoice = true;
+            lastDecisionStatus = `⚠️ ${mcpToken} 重连2次仍受阻→待人工`;
+            markInjected();
+            return;
+          }
+          if (!isToolLimit) consecutiveMacReconnects += 1;
+          doSendReply(`${mcpToken} 继续完成剩余步骤`, isToolLimit ? `工具上限兜底+${mcpToken}` : `异常兜底+${mcpToken}`);
+          return;
+        }
         lastDecisionStatus = `S2异常(${s2Res?.kind || 'err'})`;
         markInjected();
         return;
@@ -2532,6 +2772,20 @@
           return;
         }
         doSendReply(CONTINUE_TEXT, '正则回退');
+        return;
+      }
+
+      if (settings.autoMacReconnect && (isMcpProblem || isToolLimit)) {
+        const mcpToken = getMcpMentionToken();
+        if (!isToolLimit && consecutiveMacReconnects >= MAX_CONSECUTIVE_MAC_RECONNECTS) {
+          lastHandledResponseKey = info.key;
+          needsHumanChoice = true;
+          lastDecisionStatus = `⚠️ ${mcpToken} 重连2次仍受阻→待人工`;
+          markInjected();
+          return;
+        }
+        if (!isToolLimit) consecutiveMacReconnects += 1;
+        doSendReply(`${mcpToken} 继续完成剩余步骤`, isToolLimit ? `工具上限+${mcpToken}` : `异常重连+${mcpToken}`);
         return;
       }
 
@@ -4912,6 +5166,41 @@
       popoverEl.appendChild(renderToggleRow(item));
     }
 
+    // 目标 MCP 名称快捷配置（默认 Mac，学生可按自己电脑修改）
+    const mcpRow = document.createElement('div');
+    mcpRow.style.cssText =
+      'display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:6px;padding:5px 8px;border-radius:8px;background:rgba(138,180,248,0.08);border:1px solid rgba(138,180,248,0.22);font-size:11px;';
+    const mcpLbl = document.createElement('span');
+    mcpLbl.style.cssText = 'color:#aecbfa;white-space:nowrap;';
+    mcpLbl.textContent = '目标 MCP 名（默认 Mac）';
+    const mcpNameInput = document.createElement('input');
+    mcpNameInput.type = 'text';
+    mcpNameInput.value = normalizeMcpName(settings.mcpMentionName);
+    mcpNameInput.placeholder = 'Mac';
+    mcpNameInput.title = '自动补全、异常重连、工具上限续跑与 {{mcp}} 模板统一使用此名称（学生可改为自己的 MCP 名）';
+    mcpNameInput.style.cssText =
+      'width:96px;padding:2px 6px;border-radius:6px;border:1px solid rgba(138,180,248,0.38);background:rgba(17,19,24,0.85);color:#e8eaed;font-size:11px;text-align:right;outline:none;';
+    const commitMcpName = () => {
+      const nextName = normalizeMcpName(mcpNameInput.value);
+      mcpNameInput.value = nextName;
+      if (settings.mcpMentionName !== nextName) {
+        settings.mcpMentionName = nextName;
+        saveSettings();
+        lastDecisionStatus = `✅ 目标 MCP 已设为 @${nextName}`;
+        markInjected();
+      }
+    };
+    mcpNameInput.addEventListener('change', commitMcpName);
+    mcpNameInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        commitMcpName();
+        mcpNameInput.blur();
+      }
+    });
+    mcpRow.append(mcpLbl, mcpNameInput);
+    popoverEl.appendChild(mcpRow);
+
     // 极简一行 vLLM Key 状态 + 独立「替换 Key」按钮
     const keyBar = document.createElement('div');
     keyBar.style.cssText =
@@ -4966,6 +5255,8 @@
     advDetails.appendChild(advSum);
 
     const advToggles = [
+      { label: '发送前忘加 @MCP 自动补全', key: 'preSendAgentAutoAttach' },
+      { label: 'MCP异常/未挂载/工具上限自动补全', key: 'autoMacReconnect' },
       { label: '无“始终允许”时回退“允许”', key: 'fallbackToChatOrOnce' },
       { label: `监测侧边栏小旗${autoOpenedCount > 0 ? `(${autoOpenedCount})` : ''}`, key: 'sidebarFlagWatch' },
       { label: '自动打开的标签完工自动关', key: 'autoCloseHandledTab' },
