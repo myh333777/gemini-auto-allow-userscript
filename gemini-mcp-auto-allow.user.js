@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini MCP & Task Auto Always Allow (+ Prompt Queue & Multi-Tab)
 // @namespace    https://github.com/myh333777/gemini-auto-allow-userscript
-// @version      5.2.3
+// @version      5.2.4
 // @description  全能 Gemini 网页版增强助手：发送前自动识别补全 @MCP 芯片（默认 @Mac，支持自定义如 @mac3/@Win）；MCP 不可用/未附带 @MCP/工具调用数量上限自动补全续跑；多账号 5小时/周度额度监控（Free/Pro/Ultra 识别 + 限额熔断推荐切号）；// 快捷项目路径与提示词 JSON 导入导出；假小旗 24 小时静默与空任务过滤；纯推广弹窗自动 Esc 放行；S1+S2（vllm-sr/auto）精准代答；自动审批、消息排队与多标签总览。
 // @author       myh333777
 // @match        https://gemini.google.com/*
@@ -21,7 +21,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '5.2.3';
+  const SCRIPT_VERSION = '5.2.4';
 
   // 双注入防冲突护栏（避免与扩展或重复脚本同时运行造成双份浮窗与抢发）
   if (
@@ -365,6 +365,7 @@
   let quotaAccountsData = {};
   let quotaLastFetchAt = 0;
   let quotaFetchInFlight = false;
+  let quotaLastError = '';
   let quotaPopoverEl = null;
   let quotaPopoverOpen = false;
   let quota5hRingBtn = null;
@@ -7725,7 +7726,14 @@
   // ==================== 模块 9：多账号 5小时/周度额度监控（右侧双圆环进度条） ====================
   function getUrlAccountIndex() {
     const m = (location.pathname || '').match(/\/u\/(\d+)/);
-    return m ? m[1] : '0';
+    if (m) return m[1];
+    try {
+      const authuser = new URLSearchParams(location.search || '').get('authuser');
+      if (authuser && /^\d+$/.test(authuser.trim())) {
+        return authuser.trim();
+      }
+    } catch (_) {}
+    return '0';
   }
 
   function resolveQuotaAccountAuthuser(idx, acc) {
@@ -7985,8 +7993,16 @@
 
   function extractPoolsFromAccount(acc) {
     const pools = Array.isArray(acc?.pools) ? acc.pools : [];
-    const fiveH = pools.find((p) => /FIVE_HOUR/i.test(p.poolType || '')) || pools[0] || null;
-    const weekly = pools.find((p) => /WEEKLY/i.test(p.poolType || '')) || pools[1] || null;
+    const fiveHExplicit = pools.find((p) => /FIVE_HOUR/i.test(p.poolType || '')) || null;
+    const weeklyExplicit = pools.find((p) => /WEEKLY/i.test(p.poolType || '')) || null;
+    const fiveH =
+      fiveHExplicit ||
+      pools.find((p) => p && p !== weeklyExplicit && !/WEEKLY/i.test(p.poolType || '')) ||
+      null;
+    const weekly =
+      weeklyExplicit ||
+      pools.find((p) => p && p !== fiveH && !/FIVE_HOUR/i.test(p.poolType || '')) ||
+      null;
     return { fiveH, weekly };
   }
 
@@ -8014,100 +8030,199 @@
     return null;
   }
 
+  function fetchUsagePageViaGmXhr(absoluteUrl) {
+    return new Promise((resolve) => {
+      if (typeof GM_xmlhttpRequest !== 'function') {
+        resolve({ ok: false, error: 'gm_xhr_unavailable' });
+        return;
+      }
+      try {
+        GM_xmlhttpRequest({
+          method: 'GET',
+          url: absoluteUrl,
+          anonymous: false,
+          timeout: 15000,
+          headers: {
+            Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          },
+          onload: (res) => {
+            const status = Number(res?.status || 0);
+            const finalUrl = String(res?.finalUrl || absoluteUrl);
+            const html = typeof res?.responseText === 'string' ? res.responseText : '';
+            if (status >= 200 && status < 300) {
+              resolve({ ok: true, status, finalUrl, html });
+            } else {
+              resolve({ ok: false, status, finalUrl, html, error: `HTTP ${status || 'ERR'}` });
+            }
+          },
+          onerror: (err) => {
+            resolve({ ok: false, error: err?.error || err?.message || 'gm_xhr_error' });
+          },
+          ontimeout: () => {
+            resolve({ ok: false, error: 'timeout' });
+          },
+        });
+      } catch (err) {
+        resolve({ ok: false, error: err?.message || 'gm_xhr_throw' });
+      }
+    });
+  }
+
+  async function fetchUsagePageHtml(targetUrl) {
+    const absUrl = new URL(targetUrl, location.origin).href;
+    // Tampermonkey 沙箱下的 fetch 没有扩展 host_permissions，遇到 accounts.google.com 跨源重定向会 CORS 失败，
+    // 也可能被页面 Service Worker 拦截；优先同源 fetch，失败时自动回退 GM_xmlhttpRequest（后台带 Cookie 且绕过 CORS/SW）。
+    let fetchErr = '';
+    try {
+      const res = await fetch(targetUrl, { credentials: 'include' });
+      const finalUrl = res.url || absUrl;
+      if (res.ok) {
+        const html = await res.text();
+        return { ok: true, status: res.status, finalUrl, html, via: 'fetch' };
+      }
+      fetchErr = `HTTP ${res.status}`;
+    } catch (err) {
+      fetchErr = err?.message || 'fetch failed';
+    }
+    if (typeof GM_xmlhttpRequest === 'function') {
+      const gmRes = await fetchUsagePageViaGmXhr(absUrl);
+      if (gmRes.ok || gmRes.finalUrl) {
+        return { ...gmRes, via: 'gm_xhr' };
+      }
+      return { ok: false, error: gmRes.error || fetchErr || 'fetch failed', via: 'gm_xhr' };
+    }
+    return { ok: false, error: fetchErr || 'fetch failed', via: 'fetch' };
+  }
+
+  function parseUsageHtmlPayload(html, accountIndex) {
+    let email = null;
+    const wizMatch = html.match(/"oPEP7c"\s*:\s*"([^"]+@google[^"]*|[^"]+@gmail\.com|[^"]+@[^"]+)"/i);
+    if (wizMatch && wizMatch[1]) {
+      email = wizMatch[1];
+    } else {
+      const metaMatch =
+        html.match(/og-profile-acct[^>]*content=["']([^"']+)["']/i) ||
+        html.match(/content=["']([^"']+)["'][^>]*og-profile-acct/i);
+      if (metaMatch && metaMatch[1]) {
+        email = metaMatch[1];
+      } else if (accountIndex === getUrlAccountIndex()) {
+        email = document.querySelector('meta[name="og-profile-acct"]')?.content || `Account #${accountIndex}`;
+      } else {
+        email = `Account #${accountIndex}`;
+      }
+    }
+
+    const scriptRegex = /<script[^>]*data-bg3-relay-preload[^>]*>([\s\S]*?)<\/script>/g;
+    let m;
+    const chunkMap = {};
+    while ((m = scriptRegex.exec(html)) !== null) {
+      try {
+        const data = JSON.parse(m[1]);
+        for (const evt of data.events || []) {
+          if (evt.chunk) {
+            chunkMap[evt.id] = (chunkMap[evt.id] || '') + evt.chunk;
+          }
+        }
+      } catch (_) {}
+    }
+    let info = null;
+    for (const ck of Object.values(chunkMap)) {
+      try {
+        info = findUsageInfoRecursive(JSON.parse(ck));
+        if (info) break;
+      } catch (_) {}
+    }
+    if (!info) {
+      return { email, info: null };
+    }
+    const pools = (info.pools || []).map((p) => {
+      const resetDate = p.gxu?.windowRefreshesAt ? new Date(p.gxu.windowRefreshesAt) : null;
+      const raw = typeof p.percentageUsed === 'number' && Number.isFinite(p.percentageUsed) ? p.percentageUsed : 0;
+      const displayPercent = raw > 1 && raw <= 100 ? Math.round(raw) : Math.round(raw * 100);
+      return {
+        poolType: p.poolType,
+        rawPercent: raw,
+        displayPercent,
+        resetTime: resetDate ? resetDate.getTime() : null,
+      };
+    });
+    const pickBool = (k) => {
+      const bm = html.match(new RegExp(`\\\\?"${k}\\\\?":(true|false)`, 'i'));
+      return bm ? bm[1].toLowerCase() === 'true' : null;
+    };
+    const isNeon = pickBool('isTierNeonConsumerAccount') === true || pickBool('canSeeTierNeonLogo') === true;
+    const isTier2 = pickBool('isTier2ConsumerAccount') === true;
+    const isTier1 = pickBool('isTier1ConsumerAccount') === true;
+    const isHelium = pickBool('canSeeTierHeliumLogo') === true;
+    const canUp1 = pickBool('canUpgradeToTier1Subscription');
+    let effTier = info.subscriptionTier || 'Standard';
+    if (isNeon) effTier = 'TIER_NEON';
+    else if (isTier2) effTier = 'TIER2';
+    else if (isTier1) effTier = 'TIER1';
+    else if (isHelium) effTier = 'TIER_HELIUM';
+    else if (
+      (pickBool('isTier1ConsumerAccount') === false &&
+        pickBool('isTier2ConsumerAccount') === false &&
+        pickBool('isTierNeonConsumerAccount') === false) ||
+      canUp1 === true
+    ) {
+      effTier = 'TIER0';
+    }
+    return {
+      email,
+      info,
+      result: {
+        authuser: String(accountIndex),
+        email,
+        tier: effTier,
+        pools,
+        lastUpdated: Date.now(),
+      },
+    };
+  }
+
   async function fetchSingleAccountQuota(accountIndex) {
     const targetUrl = accountIndex === '0' ? '/usage' : `/u/${accountIndex}/usage`;
     try {
-      const res = await fetch(targetUrl, { credentials: 'include' });
-      if (!res.ok) {
-        return { error: `HTTP ${res.status}` };
+      let page = await fetchUsagePageHtml(targetUrl);
+      const finalUrl = page.finalUrl || '';
+      if (finalUrl.includes('accounts.google.com') || finalUrl.includes('/sorry')) {
+        return { notLoggedIn: true };
       }
-      const finalUrl = res.url || '';
-      if (accountIndex !== '0') {
+      if (!page.ok) {
+        return { error: page.error || `HTTP ${page.status || 'ERR'}` };
+      }
+      if (accountIndex !== '0' && finalUrl) {
         const redirMatch = finalUrl.match(/\/u\/(\d+)/);
         const finalIdx = redirMatch ? redirMatch[1] : '0';
         if (finalIdx !== accountIndex) {
           return { notLoggedIn: true };
         }
       }
-      const html = await res.text();
-      let email = null;
-      const wizMatch = html.match(/"oPEP7c"\s*:\s*"([^"]+@google[^"]*|[^"]+@gmail\.com|[^"]+@[^"]+)"/i);
-      if (wizMatch && wizMatch[1]) {
-        email = wizMatch[1];
-      } else {
-        const metaMatch =
-          html.match(/og-profile-acct[^>]*content=["']([^"']+)["']/i) ||
-          html.match(/content=["']([^"']+)["'][^>]*og-profile-acct/i);
-        if (metaMatch && metaMatch[1]) {
-          email = metaMatch[1];
-        } else if (accountIndex === getUrlAccountIndex()) {
-          email = document.querySelector('meta[name="og-profile-acct"]')?.content || `Account #${accountIndex}`;
-        } else {
-          email = `Account #${accountIndex}`;
+      let parsed = parseUsageHtmlPayload(page.html || '', accountIndex);
+      // 若页面 fetch 返回了被 Service Worker/SPA 拦截的壳 HTML（不含 data-bg3-relay-preload），再用 GM_xmlhttpRequest 直连拉一次 SSR 源码
+      if (!parsed.info && page.via === 'fetch' && typeof GM_xmlhttpRequest === 'function') {
+        const absUrl = new URL(targetUrl, location.origin).href;
+        const gmPage = await fetchUsagePageViaGmXhr(absUrl);
+        const gmFinalUrl = gmPage.finalUrl || '';
+        if (gmFinalUrl.includes('accounts.google.com') || gmFinalUrl.includes('/sorry')) {
+          return { notLoggedIn: true };
         }
-      }
-
-      const scriptRegex = /<script[^>]*data-bg3-relay-preload[^>]*>([\s\S]*?)<\/script>/g;
-      let m;
-      const chunkMap = {};
-      while ((m = scriptRegex.exec(html)) !== null) {
-        try {
-          const data = JSON.parse(m[1]);
-          for (const evt of data.events || []) {
-            if (evt.chunk) {
-              chunkMap[evt.id] = (chunkMap[evt.id] || '') + evt.chunk;
+        if (gmPage.ok && gmPage.html) {
+          if (accountIndex !== '0' && gmFinalUrl) {
+            const redirMatch = gmFinalUrl.match(/\/u\/(\d+)/);
+            const finalIdx = redirMatch ? redirMatch[1] : '0';
+            if (finalIdx !== accountIndex) {
+              return { notLoggedIn: true };
             }
           }
-        } catch (_) {}
+          parsed = parseUsageHtmlPayload(gmPage.html, accountIndex);
+        }
       }
-      let info = null;
-      for (const ck of Object.values(chunkMap)) {
-        try {
-          info = findUsageInfoRecursive(JSON.parse(ck));
-          if (info) break;
-        } catch (_) {}
+      if (!parsed.info) {
+        return { email: parsed.email, error: '无额度数据' };
       }
-      if (!info) {
-        return { email, error: '无额度数据' };
-      }
-      const pools = (info.pools || []).map((p) => {
-        const resetDate = p.gxu?.windowRefreshesAt ? new Date(p.gxu.windowRefreshesAt) : null;
-        return {
-          poolType: p.poolType,
-          rawPercent: p.percentageUsed || 0,
-          displayPercent: Math.round((p.percentageUsed || 0) * 100),
-          resetTime: resetDate ? resetDate.getTime() : null,
-        };
-      });
-      const pickBool = (k) => {
-        const bm = html.match(new RegExp(`\\\\?"${k}\\\\?":(true|false)`, 'i'));
-        return bm ? bm[1].toLowerCase() === 'true' : null;
-      };
-      const isNeon = pickBool('isTierNeonConsumerAccount') === true || pickBool('canSeeTierNeonLogo') === true;
-      const isTier2 = pickBool('isTier2ConsumerAccount') === true;
-      const isTier1 = pickBool('isTier1ConsumerAccount') === true;
-      const isHelium = pickBool('canSeeTierHeliumLogo') === true;
-      const canUp1 = pickBool('canUpgradeToTier1Subscription');
-      let effTier = info.subscriptionTier || 'Standard';
-      if (isNeon) effTier = 'TIER_NEON';
-      else if (isTier2) effTier = 'TIER2';
-      else if (isTier1) effTier = 'TIER1';
-      else if (isHelium) effTier = 'TIER_HELIUM';
-      else if (
-        (pickBool('isTier1ConsumerAccount') === false &&
-          pickBool('isTier2ConsumerAccount') === false &&
-          pickBool('isTierNeonConsumerAccount') === false) ||
-        canUp1 === true
-      ) {
-        effTier = 'TIER0';
-      }
-      return {
-        authuser: String(accountIndex),
-        email,
-        tier: effTier,
-        pools,
-        lastUpdated: Date.now(),
-      };
+      return parsed.result;
     } catch (err) {
       return { error: err?.message || 'fetch failed' };
     }
@@ -8171,6 +8286,10 @@
         if (!curRes.notLoggedIn && !curRes.error && curRes.pools) {
           quotaAccountsData[currentIdx] = curRes;
           quotaLastFetchAt = Date.now();
+          quotaLastError = '';
+        } else {
+          quotaLastError = curRes.notLoggedIn ? '当前账号未登录' : curRes.error || '无额度数据';
+          console.warn(`[Gemini Auto Allow] 额度查询失败 (u/${currentIdx}): ${quotaLastError}`);
         }
       } else {
         // 第一批并行拉取 /u/0 ~ /u/4（以及当前号），1-2秒即可完整出结果；若高编号仍在线再继续探测至 /u/9
@@ -8215,6 +8334,9 @@
           }
         }
         quotaLastFetchAt = Date.now();
+        if (quotaAccountsData[currentIdx]) {
+          quotaLastError = '';
+        }
       }
       saveQuotaCache();
     } finally {
@@ -8248,7 +8370,7 @@
     if (!show) return;
 
     const curIdx = getUrlAccountIndex();
-    const curAcc = quotaAccountsData[curIdx] || Object.values(quotaAccountsData)[0] || null;
+    const curAcc = quotaAccountsData[curIdx] || null;
     const { fiveH, weekly } = extractPoolsFromAccount(curAcc);
 
     const pct5h = fiveH ? fiveH.displayPercent : null;
@@ -8380,7 +8502,11 @@
     if (keys.length === 0) {
       const empty = document.createElement('div');
       empty.style.cssText = 'padding:18px 8px;text-align:center;color:#9aa0a6;font-size:11px;';
-      empty.textContent = quotaFetchInFlight ? '正在获取当前账号额度…' : '暂未读取到当前账号额度，请点击右上角「当前」刷新。';
+      empty.textContent = quotaFetchInFlight
+        ? '正在获取当前账号额度…'
+        : quotaLastError
+          ? `暂未读取到当前账号额度（${quotaLastError}），请点击右上角「当前」刷新。`
+          : '暂未读取到当前账号额度，请点击右上角「当前」刷新。';
       quotaPopoverEl.appendChild(empty);
       return;
     }
