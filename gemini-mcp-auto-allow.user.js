@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini MCP & Task Auto Always Allow (+ Prompt Queue & Multi-Tab)
 // @namespace    https://github.com/myh333777/gemini-auto-allow-userscript
-// @version      5.2.4
+// @version      5.2.5
 // @description  全能 Gemini 网页版增强助手：发送前自动识别补全 @MCP 芯片（默认 @Mac，支持自定义如 @mac3/@Win）；MCP 不可用/未附带 @MCP/工具调用数量上限自动补全续跑；多账号 5小时/周度额度监控（Free/Pro/Ultra 识别 + 限额熔断推荐切号）；// 快捷项目路径与提示词 JSON 导入导出；假小旗 24 小时静默与空任务过滤；纯推广弹窗自动 Esc 放行；S1+S2（vllm-sr/auto）精准代答；自动审批、消息排队与多标签总览。
 // @author       myh333777
 // @match        https://gemini.google.com/*
@@ -21,7 +21,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '5.2.4';
+  const SCRIPT_VERSION = '5.2.5';
 
   // 双注入防冲突护栏（避免与扩展或重复脚本同时运行造成双份浮窗与抢发）
   if (
@@ -399,6 +399,8 @@
               text: item.text,
               mergeWithPrev: idx === 0 ? false : Boolean(item.mergeWithPrev),
               createdAt: item.createdAt || Date.now(),
+              agentChecked: Boolean(item.agentChecked) || /^\s*@/.test(item.text),
+              checkingAgent: false,
             }));
           return;
         }
@@ -416,7 +418,14 @@
       if (queue.length === 0) {
         sessionStorage.removeItem(key);
       } else {
-        sessionStorage.setItem(key, JSON.stringify(queue));
+        const serializable = queue.map((it) => ({
+          id: it.id,
+          text: it.text,
+          mergeWithPrev: Boolean(it.mergeWithPrev),
+          createdAt: it.createdAt || Date.now(),
+          agentChecked: Boolean(it.agentChecked),
+        }));
+        sessionStorage.setItem(key, JSON.stringify(serializable));
       }
     } catch (_) {
       // 忽略存储异常
@@ -599,18 +608,189 @@
     return cachedEditorEl;
   }
 
+  const EDITOR_BLOCK_TAGS = new Set([
+    'P',
+    'DIV',
+    'LI',
+    'PRE',
+    'BLOCKQUOTE',
+    'H1',
+    'H2',
+    'H3',
+    'H4',
+    'H5',
+    'H6',
+  ]);
+
+  function readMentionChipToken(node) {
+    if (!node || typeof node.getAttribute !== 'function') {
+      return '';
+    }
+    const raw = (
+      node.getAttribute('data-doc-chip-title') ||
+      node.getAttribute('aria-label') ||
+      node.textContent ||
+      ''
+    )
+      .replace(/\u200B/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!raw) {
+      return '';
+    }
+    return raw.startsWith('@') ? raw : `@${raw}`;
+  }
+
+  function extractInlineNodesText(container) {
+    const children = container && container.childNodes ? [...container.childNodes] : [];
+    if (children.length === 0) {
+      return String(container?.textContent || '').replace(/\u200B/g, '');
+    }
+    // 仅含单个/多个占位 <br> 的空行块（如 Quill/Lexical 的 <p><br></p>）返回空串，避免把空行倍增
+    let hasMeaningfulContent = false;
+    let lastMeaningfulIdx = -1;
+    for (let i = 0; i < children.length; i += 1) {
+      const child = children[i];
+      if (child.nodeType === 3) {
+        const v = String(child.nodeValue || '').replace(/\u200B/g, '');
+        if (v.length > 0) {
+          hasMeaningfulContent = true;
+          lastMeaningfulIdx = i;
+        }
+      } else if (child.nodeType === 1) {
+        const tag = (child.tagName || '').toUpperCase();
+        if (tag !== 'BR') {
+          hasMeaningfulContent = true;
+          lastMeaningfulIdx = i;
+        }
+      }
+    }
+    if (!hasMeaningfulContent) {
+      return '';
+    }
+
+    let out = '';
+    for (let i = 0; i < children.length; i += 1) {
+      const child = children[i];
+      if (child.nodeType === 3) {
+        out += String(child.nodeValue || '').replace(/\u200B/g, '');
+      } else if (child.nodeType === 1) {
+        const tag = (child.tagName || '').toUpperCase();
+        if (tag === 'BR') {
+          // 忽略块级末尾的占位 <br>（例如 <p>text<br></p>），保留块中间的软换行 <br>
+          if (i < lastMeaningfulIdx) {
+            out += '\n';
+          }
+        } else if (
+          typeof child.getAttribute === 'function' &&
+          child.getAttribute('data-at-mention-chip') === 'true'
+        ) {
+          out += readMentionChipToken(child);
+        } else if (EDITOR_BLOCK_TAGS.has(tag)) {
+          const nested = extractInlineNodesText(child);
+          if (out.length > 0 && !out.endsWith('\n')) {
+            out += '\n';
+          }
+          out += nested;
+          if (i < lastMeaningfulIdx) {
+            out += '\n';
+          }
+        } else {
+          out += extractInlineNodesText(child);
+        }
+      }
+    }
+    return out;
+  }
+
   function getEditorRawText(editor) {
     if (!editor) {
       return '';
     }
     if (editor.tagName === 'TEXTAREA' || editor.tagName === 'INPUT') {
-      return (editor.value || '').trim();
+      return String(editor.value || '')
+        .replace(/\u200B/g, '')
+        .replace(/\r\n?/g, '\n')
+        .trim();
     }
-    // 保留多行换行结构
+    // 优先基于 DOM 块级节点逐行提取：避免 Chromium 对 Quill/Lexical 的相邻 <p> 调用 innerText 时自动插入双换行（\n\n）
+    if (editor.childNodes && editor.childNodes.length > 0) {
+      const children = [...editor.childNodes];
+      const hasBlockChild = children.some(
+        (node) => node && node.nodeType === 1 && EDITOR_BLOCK_TAGS.has((node.tagName || '').toUpperCase())
+      );
+      let extracted = '';
+      if (hasBlockChild) {
+        const lines = [];
+        for (const node of children) {
+          if (!node) continue;
+          if (node.nodeType === 3) {
+            const v = String(node.nodeValue || '').replace(/\u200B/g, '');
+            if (v.length > 0) {
+              if (lines.length > 0) {
+                lines[lines.length - 1] += v;
+              } else {
+                lines.push(v);
+              }
+            }
+          } else if (node.nodeType === 1) {
+            const tag = (node.tagName || '').toUpperCase();
+            if (EDITOR_BLOCK_TAGS.has(tag)) {
+              lines.push(extractInlineNodesText(node));
+            } else if (tag === 'BR') {
+              lines.push('');
+            } else if (
+              typeof node.getAttribute === 'function' &&
+              node.getAttribute('data-at-mention-chip') === 'true'
+            ) {
+              const token = readMentionChipToken(node);
+              if (lines.length > 0) {
+                lines[lines.length - 1] += token;
+              } else {
+                lines.push(token);
+              }
+            } else {
+              const inline = extractInlineNodesText(node);
+              if (lines.length > 0) {
+                lines[lines.length - 1] += inline;
+              } else {
+                lines.push(inline);
+              }
+            }
+          }
+        }
+        extracted = lines.join('\n');
+      } else {
+        extracted = extractInlineNodesText(editor);
+      }
+      return extracted
+        .replace(/\u200B/g, '')
+        .replace(/\r\n?/g, '\n')
+        .trim();
+    }
+    // 兜底：无 DOM 子节点时回退 innerText / textContent
     const text = (editor.innerText || editor.textContent || '')
       .replace(/\u200B/g, '')
-      .replace(/\r\n/g, '\n');
+      .replace(/\r\n?/g, '\n');
     return text.trim();
+  }
+
+  function tryPastePlainTextInEditor(editor, text) {
+    if (!editor || typeof DataTransfer !== 'function' || typeof ClipboardEvent !== 'function') {
+      return false;
+    }
+    try {
+      const data = new DataTransfer();
+      data.setData('text/plain', String(text || '').replace(/\r\n?/g, '\n'));
+      const ev = new ClipboardEvent('paste', {
+        bubbles: true,
+        cancelable: true,
+        clipboardData: data,
+      });
+      return !editor.dispatchEvent(ev);
+    } catch (_) {
+      return false;
+    }
   }
 
   function clearEditor(editor) {
@@ -643,15 +823,17 @@
     }
 
     if (editor.tagName === 'TEXTAREA' || editor.tagName === 'INPUT') {
-      editor.value = text;
+      editor.value = String(text || '').replace(/\r\n?/g, '\n');
     } else if (isMentionCommand) {
       // Gemini 的 @MCP 是 Quill inline-chip，需逐字触发 @<MCP名> + 空格才能生成真实 MCP 提及芯片
-      const normalized = text.replace(/\r\n/g, '\n');
+      const normalized = String(text || '').replace(/\r\n?/g, '\n');
       const m = normalized.match(/^(@[^\s,，:：]+)([\t ]*)(\n?)([\s\S]*)$/);
       const mentionToken = m ? m[1] : getMcpMentionToken();
       const hasNewlineAfterMention = Boolean(m && m[3] === '\n');
       const trailing = m ? m[4] : '';
       let chipInserted = false;
+      const isLexical =
+        typeof editor.getAttribute === 'function' && editor.getAttribute('data-lexical-editor') === 'true';
       try {
         editor.replaceChildren();
         editor.classList.remove('ql-blank');
@@ -673,6 +855,8 @@
           if (!hasNewlineAfterMention && !trailing.includes('\n')) {
             document.execCommand('insertText', false, trailing);
             editor.dispatchEvent(new InputEvent('input', { bubbles: true, data: trailing, inputType: 'insertText' }));
+          } else if (isLexical && tryPastePlainTextInEditor(editor, `${hasNewlineAfterMention ? '\n' : ''}${trailing}`)) {
+            // Lexical 编辑器通过纯文本 paste 保持精确单换行，避免 DOM appendChild 导致空行翻倍
           } else {
             // 多行文本不能直接传给 execCommand('insertText')（Quill 会截断换行后的所有行），逐行追加 <p> 完整保留
             const lines = trailing.split('\n');
@@ -711,29 +895,48 @@
         editor.classList.remove('ql-blank');
       }
     } else {
-      const lines = text.split('\n');
-      const nodes = lines.map((line) => {
-        const p = document.createElement('p');
-        if (line.length === 0) {
-          p.appendChild(document.createElement('br'));
-        } else {
-          p.textContent = line;
+      const normalized = String(text || '').replace(/\r\n?/g, '\n');
+      const isLexical =
+        typeof editor.getAttribute === 'function' && editor.getAttribute('data-lexical-editor') === 'true';
+      let pasted = false;
+      if (isLexical) {
+        try {
+          document.execCommand('selectAll', false, null);
+          document.execCommand('delete', false, null);
+          pasted = tryPastePlainTextInEditor(editor, normalized);
+        } catch (_) {
+          pasted = false;
         }
-        return p;
-      });
-      editor.replaceChildren(...nodes);
-      editor.classList.remove('ql-blank');
+      }
+      if (!pasted) {
+        const lines = normalized.split('\n');
+        const nodes = lines.map((line) => {
+          const p = document.createElement('p');
+          if (line.length === 0) {
+            p.appendChild(document.createElement('br'));
+          } else {
+            p.textContent = line;
+          }
+          return p;
+        });
+        editor.replaceChildren(...nodes);
+        editor.classList.remove('ql-blank');
+      }
     }
 
     try {
-      editor.dispatchEvent(
-        new InputEvent('input', {
-          bubbles: true,
-          cancelable: true,
-          inputType: 'insertText',
-          data: text,
-        })
-      );
+      if (String(text || '').includes('\n')) {
+        editor.dispatchEvent(new Event('input', { bubbles: true }));
+      } else {
+        editor.dispatchEvent(
+          new InputEvent('input', {
+            bubbles: true,
+            cancelable: true,
+            inputType: 'insertText',
+            data: text,
+          })
+        );
+      }
     } catch (_) {
       editor.dispatchEvent(new Event('input', { bubbles: true }));
     }
@@ -950,38 +1153,47 @@
     const clean = String(bodyText || '');
     if (!clean) return;
     if (editor.tagName === 'TEXTAREA' || editor.tagName === 'INPUT') {
-      editor.value = `${editor.value} ${clean}`.trim();
+      editor.value = `${editor.value} ${clean.replace(/\r\n?/g, '\n')}`.trim();
       editor.dispatchEvent(new Event('input', { bubbles: true }));
       return;
     }
     // 点击 .cdk-overlay-container 菜单项后焦点可能短暂丢失，必须先把焦点与光标重置回芯片末尾
     collapseCaretToEditorEnd(editor);
-    const normalized = clean.replace(/\r\n/g, '\n');
+    const normalized = clean.replace(/\r\n?/g, '\n');
+    const existingText = String(editor.textContent || '').replace(/\u200B/g, '');
+    const needsLeadingSpace = existingText.length > 0 && !/[\s\u00A0]$/.test(existingText);
+    const leadingSpace = needsLeadingSpace ? ' ' : '';
+    const isLexical =
+      typeof editor.getAttribute === 'function' && editor.getAttribute('data-lexical-editor') === 'true';
+    if (isLexical && tryPastePlainTextInEditor(editor, `${leadingSpace}${normalized}`)) {
+      editor.classList.remove('ql-blank');
+      return;
+    }
     const lines = normalized.split('\n');
     const firstLine = lines.shift() || '';
     const beforeLen = (editor.textContent || '').length;
     if (firstLine) {
       let inserted = false;
       try {
-        inserted = Boolean(document.execCommand('insertText', false, ` ${firstLine}`));
+        inserted = Boolean(document.execCommand('insertText', false, `${leadingSpace}${firstLine}`));
       } catch (_) {}
       if (!inserted || (editor.textContent || '').length <= beforeLen) {
         const quill = findQuillInstanceSafe(editor);
         if (quill) {
           try {
             const qLen = Math.max(0, quill.getLength() - 1);
-            quill.insertText(qLen, ` ${firstLine}`, 'user');
+            quill.insertText(qLen, `${leadingSpace}${firstLine}`, 'user');
             inserted = true;
           } catch (_) {}
         }
       }
       if (!inserted || (editor.textContent || '').length <= beforeLen) {
         const lastP = editor.querySelector('p:last-of-type') || editor;
-        lastP.appendChild(document.createTextNode(` ${firstLine}`));
+        lastP.appendChild(document.createTextNode(`${leadingSpace}${firstLine}`));
       }
-    } else {
+    } else if (leadingSpace) {
       try {
-        document.execCommand('insertText', false, ' ');
+        document.execCommand('insertText', false, leadingSpace);
       } catch (_) {}
     }
     for (const line of lines) {
@@ -1820,26 +2032,48 @@
     };
   }
 
-  function enqueuePrompt(text, forceMerge) {
+  function enqueuePrompt(text, forceMerge, options) {
     const cleaned = (text || '').trim();
     if (!cleaned) {
       return false;
     }
+    const opts = options && typeof options === 'object' ? options : {};
     const shouldMerge =
       queue.length > 0 &&
       (typeof forceMerge === 'boolean' ? forceMerge : settings.queueMergeByDefault);
 
-    queue.push({
+    const alreadyHasMention = /^\s*@/.test(cleaned);
+    let finalText = cleaned;
+    let agentChecked = Boolean(opts.agentChecked) || alreadyHasMention;
+    let needsAsyncCheck = false;
+    if (opts.autoAttachAgent && !agentChecked && shouldCheckPreSendAgentText(finalText)) {
+      if (settings.preSendMcpMode !== 'smart' || didRecentUserQueriesHaveMcpChip(6)) {
+        const token = getMcpMentionToken();
+        finalText = `${token} ${finalText}`;
+        agentChecked = true;
+        lastDecisionStatus = `✨ 排队已自动补全 ${token}`;
+      } else {
+        needsAsyncCheck = true;
+      }
+    }
+
+    const item = {
       id: `q_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-      text: cleaned,
+      text: finalText,
       mergeWithPrev: shouldMerge,
       createdAt: Date.now(),
-    });
+      agentChecked,
+      checkingAgent: false,
+    };
+    queue.push(item);
     saveQueueForCurrentChat();
     renderQueueDock();
     markInjected();
     scheduleScan();
-    return true;
+    if (needsAsyncCheck) {
+      autoAttachAgentForQueueItem(item.id);
+    }
+    return item;
   }
 
   function shouldInterceptForQueue(forceQueue) {
@@ -1869,6 +2103,7 @@
     if (!editor) {
       return false;
     }
+    const hadChip = Boolean(editor.querySelector('[data-at-mention-chip="true"]'));
     const text = getEditorRawText(editor);
     if (!text) {
       return false;
@@ -1881,12 +2116,13 @@
     }
 
     clearEditor(editor);
-    enqueuePrompt(text);
+    enqueuePrompt(text, undefined, { autoAttachAgent: !hadChip, agentChecked: hadChip });
     console.info(`[Gemini Auto Allow] 已加入发送队列（当前共 ${queue.length} 条）`);
     return true;
   }
 
   let preSendChecking = false;
+  let queueDispatchChecking = false;
 
   function didRecentUserQueriesHaveMcpChip(limit = 6) {
     const queries = [...document.querySelectorAll('user-query, [data-test-id="user-query"]')];
@@ -1901,11 +2137,9 @@
     return false;
   }
 
-  function shouldCheckPreSendAgent(editor, text) {
+  function shouldCheckPreSendAgentText(text) {
     if (document.documentElement?.dataset?.gaManaged) return false;
     if (!settings.preSendAgentAutoAttach) return false;
-    if (isScriptSubmitting || preSendChecking) return false;
-    if (!editor || editor.querySelector('[data-at-mention-chip="true"]')) return false;
     const trimmed = String(text || '').trim();
     if (!trimmed || /^@/.test(trimmed)) return false;
     // 「每次都加」模式：只要没带 @ 芯片就直接触发补全（零延迟、不依赖 S1）
@@ -1923,6 +2157,67 @@
       return false;
     }
     return true;
+  }
+
+  async function autoAttachAgentForQueueItem(itemId) {
+    const item = queue.find((it) => it.id === itemId);
+    if (!item || item.checkingAgent || item.agentChecked) {
+      return false;
+    }
+    if (!shouldCheckPreSendAgentText(item.text)) {
+      item.agentChecked = true;
+      saveQueueForCurrentChat();
+      return false;
+    }
+    item.checkingAgent = true;
+    const snapshotText = item.text;
+    const token = getMcpMentionToken();
+    lastDecisionStatus = `🔍 排队消息识别是否需补全 ${token}…`;
+    renderQueueDock();
+    markInjected();
+    try {
+      const res = await queryPreSendAgentChoice(snapshotText, buildPreSendRecentContext());
+      const current = queue.find((it) => it.id === itemId);
+      if (!current) {
+        return false;
+      }
+      const resolvedToken = (res && res.token) || token;
+      if (
+        res &&
+        res.ok &&
+        res.attach &&
+        editingItemId !== itemId &&
+        current.text === snapshotText &&
+        !/^\s*@/.test(current.text)
+      ) {
+        current.text = `${resolvedToken} ${current.text}`;
+        lastDecisionStatus = `✨ 排队已自动补全 ${resolvedToken}`;
+      } else if (res && res.ok) {
+        lastDecisionStatus = `💬 排队消息无需补全 ${token}`;
+      } else {
+        lastDecisionStatus = `⚠️ 排队 ${token} 识别跳过`;
+      }
+    } catch (err) {
+      console.warn('[Gemini Auto Allow] 排队 preSendAgentAutoAttach 异常:', err);
+      lastDecisionStatus = `⚠️ 排队 ${token} 识别跳过`;
+    } finally {
+      const current = queue.find((it) => it.id === itemId);
+      if (current) {
+        current.checkingAgent = false;
+        current.agentChecked = true;
+      }
+      saveQueueForCurrentChat();
+      renderQueueDock();
+      markInjected();
+      scheduleScan();
+    }
+    return true;
+  }
+
+  function shouldCheckPreSendAgent(editor, text) {
+    if (isScriptSubmitting || preSendChecking) return false;
+    if (!editor || editor.querySelector('[data-at-mention-chip="true"]')) return false;
+    return shouldCheckPreSendAgentText(text);
   }
 
   function buildPreSendRecentContext() {
@@ -2037,7 +2332,7 @@
 
     if (shouldInterceptForQueue(false)) {
       if (currentEditor) clearEditor(currentEditor);
-      enqueuePrompt(finalText);
+      enqueuePrompt(finalText, undefined, { autoAttachAgent: false, agentChecked: true });
       return;
     }
 
@@ -2132,7 +2427,7 @@
   }
 
   function dispatchNextQueueBatchNow(ignorePaused) {
-    if (queue.length === 0 || isScriptSubmitting) {
+    if (queue.length === 0 || isScriptSubmitting || queueDispatchChecking) {
       return false;
     }
     if (!ignorePaused && queuePaused) {
@@ -2160,23 +2455,104 @@
       return false;
     }
 
-    const batchIds = new Set(batch.items.map((it) => it.id));
-    console.info(
-      `[Gemini Auto Allow] 正在派发队列消息（合并 ${batch.count} 条，剩余 ${queue.length - batch.count} 条）`
-    );
+    // 正在异步识别 @MCP 时等待识别完成再发（识别结束后会自动 scheduleScan 派发）
+    if (batch.items.some((it) => it.checkingAgent)) {
+      return false;
+    }
 
-    return fillAndSubmitPrompt(batch.combinedText, (ok) => {
-      if (ok) {
-        queue = queue.filter((it) => !batchIds.has(it.id));
+    const batchIds = new Set(batch.items.map((it) => it.id));
+    const submitBatchText = (finalText) => {
+      console.info(
+        `[Gemini Auto Allow] 正在派发队列消息（合并 ${batch.count} 条，剩余 ${queue.length - batch.count} 条）`
+      );
+      return fillAndSubmitPrompt(finalText, (ok) => {
+        if (ok) {
+          queue = queue.filter((it) => !batchIds.has(it.id));
+          saveQueueForCurrentChat();
+          consecutiveContinues = 0; // 新任务发出，重置自动继续计数
+          renderQueueDock();
+          markInjected();
+        } else {
+          console.warn('[Gemini Auto Allow] 队列派发未成功，已保留在队列中等待重试');
+          renderQueueDock();
+        }
+      });
+    };
+
+    // 派发前兜底：若队列批次尚未检查 @MCP 且不以 @ 开头，则先补全再发
+    const needsPreDispatchAgentCheck =
+      !/^\s*@/.test(batch.combinedText) &&
+      batch.items.some((it) => !it.agentChecked) &&
+      shouldCheckPreSendAgentText(batch.combinedText);
+    if (needsPreDispatchAgentCheck) {
+      const token = getMcpMentionToken();
+      if (settings.preSendMcpMode !== 'smart' || didRecentUserQueriesHaveMcpChip(6)) {
+        const activeItems = queue.filter((it) => batchIds.has(it.id));
+        activeItems.forEach((it) => {
+          it.agentChecked = true;
+        });
+        const finalText = `${token} ${batch.combinedText}`;
+        if (activeItems[0] && !/^\s*@/.test(activeItems[0].text)) {
+          activeItems[0].text = `${token} ${activeItems[0].text}`;
+        }
+        lastDecisionStatus = `✨ 排队已自动补全 ${token}`;
         saveQueueForCurrentChat();
-        consecutiveContinues = 0; // 新任务发出，重置自动继续计数
         renderQueueDock();
         markInjected();
-      } else {
-        console.warn('[Gemini Auto Allow] 队列派发未成功，已保留在队列中等待重试');
-        renderQueueDock();
+        return submitBatchText(finalText);
       }
-    });
+      queueDispatchChecking = true;
+      lastDecisionStatus = `🔍 派发前识别是否需补全 ${token}…`;
+      markInjected();
+      queryPreSendAgentChoice(batch.combinedText, buildPreSendRecentContext())
+        .then((res) => {
+          let finalText = batch.combinedText;
+          const activeItems = queue.filter((it) => batchIds.has(it.id));
+          activeItems.forEach((it) => {
+            it.agentChecked = true;
+          });
+          const resolvedToken = (res && res.token) || token;
+          if (res && res.ok && res.attach && !/^\s*@/.test(finalText)) {
+            finalText = `${resolvedToken} ${finalText}`;
+            if (activeItems[0] && !/^\s*@/.test(activeItems[0].text)) {
+              activeItems[0].text = `${resolvedToken} ${activeItems[0].text}`;
+            }
+            lastDecisionStatus = `✨ 排队已自动补全 ${resolvedToken}`;
+          } else if (res && res.ok) {
+            lastDecisionStatus = `💬 排队消息无需补全 ${token}`;
+          }
+          saveQueueForCurrentChat();
+          renderQueueDock();
+          markInjected();
+          queueDispatchChecking = false;
+          if (activeItems.length === 0) {
+            return;
+          }
+          if (!ignorePaused && queuePaused) {
+            return;
+          }
+          if (detectQuotaBanner().exhausted || isGenerating() || hasPendingConfirmationCard()) {
+            return;
+          }
+          const curEditor = getEditor();
+          if (!curEditor || getEditorRawText(curEditor).length > 0) {
+            return;
+          }
+          submitBatchText(finalText);
+        })
+        .catch((err) => {
+          console.warn('[Gemini Auto Allow] 派发前 preSendAgentAutoAttach 异常:', err);
+          queue.filter((it) => batchIds.has(it.id)).forEach((it) => {
+            it.agentChecked = true;
+          });
+          saveQueueForCurrentChat();
+          queueDispatchChecking = false;
+          submitBatchText(batch.combinedText);
+        });
+      return true;
+    }
+
+    return submitBatchText(batch.combinedText);
   }
 
   function checkQueueDispatch() {
@@ -5128,7 +5504,7 @@
       editingItemId || '',
       generating,
       pendingCard,
-      queue.map((it) => `${it.id}:${it.mergeWithPrev ? 1 : 0}:${it.text}`).join('|'),
+      queue.map((it) => `${it.id}:${it.mergeWithPrev ? 1 : 0}:${it.checkingAgent ? 1 : 0}:${it.text}`).join('|'),
     ].join('::');
 
     if (!force && renderKey === lastQueueRenderKey) {
@@ -5268,7 +5644,8 @@
 
       const badge = document.createElement('span');
       badge.className = 'gaa-q-badge';
-      badge.textContent = isMerged ? `↳ 并入第${roundIdx}轮` : `第${roundIdx}轮`;
+      const baseBadge = isMerged ? `↳ 并入第${roundIdx}轮` : `第${roundIdx}轮`;
+      badge.textContent = item.checkingAgent ? `${baseBadge} · 🔍@` : baseBadge;
       left.appendChild(badge);
 
       if (editingItemId === item.id) {
@@ -5279,6 +5656,7 @@
           e.stopPropagation();
           if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
             item.text = ta.value.trim() || item.text;
+            item.agentChecked = true;
             editingItemId = null;
             saveQueueForCurrentChat();
             renderQueueDock(true);
@@ -5297,6 +5675,7 @@
         saveBtn.textContent = '保存';
         saveBtn.addEventListener('click', () => {
           item.text = ta.value.trim() || item.text;
+          item.agentChecked = true;
           editingItemId = null;
           saveQueueForCurrentChat();
           renderQueueDock(true);
@@ -6746,10 +7125,11 @@
         const curEditor = getEditor();
         if (!curEditor) return;
         if (shouldInterceptForQueue(false)) {
+          const hadChip = Boolean(curEditor.querySelector('[data-at-mention-chip="true"]'));
           const txt = getEditorRawText(curEditor);
           if (txt) {
             clearEditor(curEditor);
-            enqueuePrompt(txt);
+            enqueuePrompt(txt, undefined, { autoAttachAgent: !hadChip, agentChecked: hadChip });
           }
           return;
         }
@@ -9394,10 +9774,11 @@
         const curEditor = getEditor();
         if (!curEditor) return;
         if (shouldInterceptForQueue(false)) {
+          const hadChip = Boolean(curEditor.querySelector('[data-at-mention-chip="true"]'));
           const txt = getEditorRawText(curEditor);
           if (txt) {
             clearEditor(curEditor);
-            enqueuePrompt(txt);
+            enqueuePrompt(txt, undefined, { autoAttachAgent: !hadChip, agentChecked: hadChip });
           }
           return;
         }
